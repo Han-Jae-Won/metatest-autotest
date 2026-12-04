@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+config.yaml
+ledger.db*
+results/
+*_백업_*.xlsx
+run/

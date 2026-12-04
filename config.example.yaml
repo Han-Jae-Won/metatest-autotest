@@ -1,0 +1,102 @@
+# 메타시스템 인터페이스 자동 테스트 툴 설정 예시
+# 그대로 쓰면 모의 서버(python -m metatest simulate)를 상대로 전체가 돌아간다.
+# 실제 테스트 환경에서는 interfaces의 host/port와 layouts를 메타시스템에 등록된 값으로 바꾼다.
+
+tester: autotest            # 시트의 '수행자'·'등록자' 칸에 들어갈 이름
+auto_defect: true           # 2단계 실패 시 결함관리대장에 자동 등록
+
+defaults:
+  timeout_sec: 3
+  encoding: euc-kr
+
+# 전문 공통 필드 이름 (레이아웃의 필드명과 맞춘다)
+protocol_fields:
+  txn_id_field: txn_id      # 거래고유번호 (요청 데이터에 없거나 {AUTO}면 자동 채번)
+  txn_id_length: 20
+  if_id_field: if_id
+  msg_type_field: msg_type
+  default_msg_type: "0200"
+  retransmit_msg_type: "0201"
+  cancel_msg_type: "0420"
+  code_field: resp_code
+  success_codes: ["00"]
+
+# 전문 레이아웃: 메타시스템의 전문 레이아웃 정의를 옮겨 적는다. type N=숫자, AN=문자
+layouts:
+  fep_std:
+    - {name: msg_type,  length: 4,  type: N}
+    - {name: txn_id,    length: 20, type: AN}
+    - {name: if_id,     length: 12, type: AN}
+    - {name: amount,    length: 12, type: N}
+    - {name: card_no,   length: 16, type: AN}
+    - {name: test_flag, length: 2,  type: AN}
+    - {name: resp_code, length: 2,  type: AN}
+    - {name: resp_msg,  length: 20, type: AN}
+
+# 인터페이스별 접속 정보. 시트의 '인터페이스 ID'로 찾고, 없으면 default를 쓴다.
+interfaces:
+  default:
+    protocol: tcp           # tcp(4자리 길이헤더 + 고정길이) | http(JSON POST)
+    host: 127.0.0.1
+    port: 9100
+    length_header: 4
+    request_layout: fep_std
+    response_layout: fep_std
+  # IF-FEP-001:
+  #   protocol: tcp
+  #   host: 10.10.1.21
+  #   port: 7001
+  #   request_layout: fep_std
+  # IF-EAI-001:
+  #   protocol: http
+  #   url: http://eai-test:8080/if/IF-EAI-001
+
+# 3단계 성능 테스트
+performance:
+  target_tps: 100           # 시트의 '목표 TPS (피크)' 값이 우선
+  concurrency: 50           # 동시 연결 수
+  mix:                      # 거래 구성비. expect = 정상으로 볼 응답코드 (기본 success_codes)
+    - {if_id: default, weight: 8, data: {amount: 10000}}
+    - {if_id: default, weight: 2, data: {amount: 50000, test_flag: E1}, expect: ["51"]}   # 업무 거절은 오류가 아님
+  # cpu_command: "ssh fep01 \"top -bn1 | awk '/Cpu/ {print 100-$8}'\""
+  scenarios:
+    PT-08:                  # 대외기관 응답 지연
+      before: {type: sim, command: "DELAY 1500", admin: "127.0.0.1:9101"}
+      after:  {type: sim, command: "NORMAL", admin: "127.0.0.1:9101"}
+    PT-10:                  # 부하 중 메타 배포
+      during: {type: sleep, seconds: 1}
+      # during: {type: shell, command: "curl -X POST http://meta-test/api/deploy/IF-FEP-001"}
+
+# 4단계 장애·복구 테스트
+failover:
+  warmup_sec: 3
+  settle_sec: 3
+  fault_sec: 5
+  recovery_wait_sec: 60
+  # load_tps: 50            # 지정하지 않으면 시트의 '부하 조건'(목표 TPS의 50%)
+  db:                       # 거래 원장 대사 (모의 서버는 SQLite)
+    driver: sqlite3         # 실제 환경 예: oracledb / pymysql / psycopg2
+    connect: {database: ledger.db}
+    query: "SELECT txn_id, status FROM ledger WHERE txn_id IN ({ids})"
+    final_statuses: [APPROVED, REJECTED, CANCELLED]
+  scenarios:
+    DR-01:                  # 대외 회선 단절
+      inject:  {type: sim, command: "DOWN", admin: "127.0.0.1:9101"}
+      recover: {type: sim, command: "UP", admin: "127.0.0.1:9101"}
+    DR-03:                  # 처리 중 프로세스 종료: 처리는 됐지만 응답이 끊김 → 재전송으로 확정
+      inject:  {type: sim, command: "DROPREPLY", admin: "127.0.0.1:9101"}
+      recover: {type: sim, command: "NORMAL", admin: "127.0.0.1:9101"}
+    DR-11:                  # 내부 네트워크 지연
+      inject:  {type: sim, command: "DELAY 4000", admin: "127.0.0.1:9101"}
+      recover: {type: sim, command: "NORMAL", admin: "127.0.0.1:9101"}
+    # DR-04:                # 실제 환경 예: 서버 다운은 운영자가 직접
+    #   inject:  {type: manual, message: "FEP 액티브 노드 전원을 내린 뒤 Enter"}
+    #   recover: {type: manual, message: "노드를 다시 올린 뒤 Enter"}
+
+# 모의 서버 (python -m metatest simulate)
+simulator:
+  host: 127.0.0.1
+  port: 9100
+  admin_port: 9101
+  layout: fep_std
+  ledger: ledger.db

@@ -1,0 +1,140 @@
+"""3단계: 성능 테스트 자동 수행.
+
+성능테스트 시트의 기준값(목표 TPS 등)과 시나리오별 부하 수준·지속 시간을 읽어 부하를 주고,
+측정 TPS, 평균·95% 응답, 오류율, CPU 최대, 관찰 내용을 채운다. 판정 열은 시트 수식이 계산한다.
+
+설정 파일 performance 항목:
+  mix: [{if_id, data, weight}]          거래 구성비 (기본)
+  cpu_command: "..."                     CPU 사용률(%)을 숫자 하나로 출력하는 명령 (선택)
+  scenarios: {PT-08: {before: hook, during: hook, after: hook, mix: [...]}}
+"""
+import asyncio
+import re
+import time
+
+from . import excel_io as X
+from .hooks import run_hook, shell_number
+from .load import LoadRun, summarize
+
+
+def parse_duration(text):
+    """'30분', '1시간', '[8]시간', '50%에서 10분마다 25%p씩 증가' 등에서 초를 뽑는다."""
+    s = str(text or "")
+    # 첫 번째 시간 값만 쓴다. 단계형은 그것이 단계 길이, 나머지는 보조 설명(예: 응답 3초 지연)이다
+    m = re.search(r"\[?(\d+(?:\.\d+)?)\]?\s*(시간|분|초)", s)
+    return float(m.group(1)) * {"시간": 3600, "분": 60, "초": 1}[m.group(2)] if m else 600
+
+
+def parse_ramp(text):
+    """단계 증가형이면 (시작 비율, 단계 증가폭) 반환."""
+    s = str(text or "")
+    if "증가" not in s and "마다" not in s:
+        return None
+    start = re.search(r"(\d+)\s*%에서", s)
+    step = re.search(r"(\d+)\s*%p", s)
+    return (int(start.group(1)) / 100 if start else 0.5, int(step.group(1)) / 100 if step else 0.25)
+
+
+async def _cpu_sampler(cmd, out, stop):
+    while not stop.is_set():
+        v = await asyncio.to_thread(shell_number, cmd)
+        if v is not None:
+            out.append(v)
+        try:
+            await asyncio.wait_for(stop.wait(), 5)
+        except asyncio.TimeoutError:
+            pass
+
+
+async def run_scenario(cfg, sc_conf, target_tps, level, duration, ramp, limits, scale, log):
+    pc = cfg.get("performance", {})
+    pf = cfg.get("protocol_fields", {})
+    code_f, succ = pf.get("code_field", "resp_code"), pf.get("success_codes", ["00"])
+    load = LoadRun(cfg, sc_conf.get("mix") or pc.get("mix"), pc.get("concurrency"))
+    cpu, stop = [], asyncio.Event()
+    cpu_task = asyncio.create_task(_cpu_sampler(pc["cpu_command"], cpu, stop)) if pc.get("cpu_command") else None
+    await run_hook(sc_conf.get("before"), log)
+    notes = []
+    try:
+        if ramp:
+            start_lvl, step = ramp
+            step_sec = max(1.0, duration * scale)
+            lvl, threshold, peak, nsteps = start_lvl, None, 0.0, 0
+            t_run = asyncio.create_task(load.run())
+            while lvl <= level + 1e-9:
+                load.set_tps(target_tps * lvl)
+                t0 = time.time()
+                await asyncio.sleep(step_sec)
+                s = summarize(load.results, code_f, succ, since=t0)
+                peak, nsteps = max(peak, s["tps"]), nsteps + 1
+                notes.append(f"{lvl:.0%}: {s['tps']:.0f}TPS, 95% {s['p95_ms'] or 0:.0f}ms, 오류 {s['error_rate'] or 0:.2%}")
+                if threshold is None and ((s["error_rate"] or 0) > limits["err"] or (s["p95_ms"] or 0) > limits["p95"]):
+                    threshold = target_tps * lvl
+                lvl += step
+            load.stop()
+            await t_run
+            notes.insert(0, f"임계 부하: {threshold:.0f}TPS 부근" if threshold else "단계 증가 구간에서 기준 초과 없음")
+        else:
+            load.set_tps(target_tps * level)
+            secs = duration * scale
+            if sc_conf.get("during"):
+                t_run = asyncio.create_task(load.run(secs))
+                await asyncio.sleep(secs / 2)
+                await run_hook(sc_conf.get("during"), log)
+                await t_run
+            else:
+                await load.run(secs)
+    finally:
+        await run_hook(sc_conf.get("after"), log)
+        stop.set()
+        if cpu_task:
+            await cpu_task
+    s = summarize(load.results, code_f, succ)
+    if ramp:
+        s["tps"] = peak          # 단계 증가형은 도달한 최대 처리량
+        duration = duration * nsteps
+    s["cpu_max"] = max(cpu) / 100 if cpu else None
+    errs = {}
+    for _, _, r in load.results:
+        c = r.code(code_f)
+        exp = r.expect if isinstance(r.expect, list) else ([r.expect] if r.expect else succ)
+        if c not in [str(e) for e in exp]:
+            errs[c] = errs.get(c, 0) + 1
+    if errs:
+        notes.append("오류 분포: " + ", ".join(f"{k} {v}건" for k, v in sorted(errs.items(), key=lambda x: -x[1])[:5]))
+    notes.append(f"총 {s['count']}건 송신, 실제 수행 {duration * scale:.0f}초" + (f" (설계 {duration:.0f}초의 {scale:g}배)" if scale != 1 else ""))
+    return s, "; ".join(notes)
+
+
+def run(cfg, book, scale=1.0, only=None, log=print):
+    t = book.table(X.SHEET_PERF, "시나리오 ID")
+    inp = book.inputs(X.SHEET_PERF, t.header_row)
+    target = float(X.find_input(inp, "목표", "TPS", default=cfg.get("performance", {}).get("target_tps", 100)))
+    limits = {"err": float(X.find_input(inp, "오류율", default=0.001)),
+              "p95": float(X.find_input(inp, "95%", default=1000))}
+    scs = cfg.get("performance", {}).get("scenarios", {})
+    done = []
+    for r in list(t.rows()):
+        sid = str(t.get(r, "시나리오 ID"))
+        if only and sid not in only:
+            continue
+        sc_conf = scs.get(sid, {})
+        if sc_conf.get("skip"):
+            log(f"  {sid}: 설정에서 제외")
+            continue
+        level = float(t.get(r, "부하 수준 (목표 대비)", 1.0))
+        dur_text = t.get(r, "지속 시간·방법", "")
+        duration = float(sc_conf.get("duration_sec") or parse_duration(dur_text))
+        ramp = parse_ramp(dur_text)
+        log(f"  {sid}: 목표 {target * level:.0f}TPS, {duration * scale:.0f}초" + (" (단계 증가)" if ramp else ""))
+        s, note = asyncio.run(run_scenario(cfg, sc_conf, target, level, duration, ramp, limits, scale, log))
+        t.set(r, "측정 TPS", round(s["tps"], 1))
+        t.set(r, "평균 응답 (ms)", round(s["avg_ms"], 1) if s["avg_ms"] is not None else None)
+        t.set(r, "95% 응답 (ms)", round(s["p95_ms"], 1) if s["p95_ms"] is not None else None)
+        t.set(r, "오류율", round(s["error_rate"], 5) if s["error_rate"] is not None else None)
+        if s["cpu_max"] is not None:
+            t.set(r, "CPU 최대", round(s["cpu_max"], 3))
+        t.set(r, "관찰 내용·병목", f"[자동 {X.today():%Y-%m-%d}] {note}")
+        log(f"    → {s['tps']:.1f}TPS, 평균 {s['avg_ms'] or 0:.1f}ms, 95% {s['p95_ms'] or 0:.1f}ms, 오류율 {s['error_rate'] or 0:.3%}")
+        done.append({"id": sid, **{k: v for k, v in s.items()}, "note": note})
+    return done
