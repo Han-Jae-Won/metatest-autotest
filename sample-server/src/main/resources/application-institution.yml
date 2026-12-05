@@ -1,0 +1,13 @@
+# 가상 대외기관 프로파일: java -jar sample-fep-server.jar --spring.profiles.active=institution
+spring:
+  main:
+    web-application-type: none
+  datasource:
+    url: jdbc:sqlite:./data/institution.db?journal_mode=WAL&synchronous=NORMAL&busy_timeout=10000
+
+app:
+  role: inst
+  institution:
+    bind: 0.0.0.0
+    port: 9200
+    admin-port: 9201

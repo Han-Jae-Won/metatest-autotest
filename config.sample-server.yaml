@@ -1,0 +1,114 @@
+# 샘플 FEP·EAI 서버(sample-server/, Spring Boot)를 상대로 돌리는 설정
+# 서버 기동: sample-server/README.md 참고 (가상 대외기관 9200 + FEP 9100/관리 9101 + EAI 9102)
+# 파이썬 모의 서버 설정(config.example.yaml)과 포트·명령이 같고, 다른 점은 아래 세 가지다.
+#   1) 원장 DB 경로: sample-server/data/fep-ledger.db (서버를 sample-server 폴더에서 띄운 경우)
+#   2) 기관 쪽 장애 시나리오 추가: 가상 대외기관 관리 포트 9201 (DR-02, DR-05)
+#   3) 기관 무응답 시 FEP는 5초 뒤 응답코드 68을 준다. 툴 timeout_sec(3초)이 더 짧아 툴은 TIMEOUT으로 본다
+
+tester: autotest            # 시트의 '수행자'·'등록자' 칸에 들어갈 이름
+auto_defect: true           # 2단계 실패 시 결함관리대장에 자동 등록
+
+defaults:
+  timeout_sec: 3
+  encoding: euc-kr
+
+# 전문 공통 필드 이름 (레이아웃의 필드명과 맞춘다)
+protocol_fields:
+  txn_id_field: txn_id      # 거래고유번호 (요청 데이터에 없거나 {AUTO}면 자동 채번)
+  txn_id_length: 20
+  if_id_field: if_id
+  msg_type_field: msg_type
+  default_msg_type: "0200"
+  retransmit_msg_type: "0201"
+  cancel_msg_type: "0420"
+  code_field: resp_code
+  success_codes: ["00"]
+  duplicate_codes: ["94"]   # 같은 거래고유번호 재요청 시 기관이 돌려주는 중복 거절 코드 (동시 발사 판정용)
+
+# 전문 레이아웃: 메타시스템의 전문 레이아웃 정의를 옮겨 적는다. type N=숫자, AN=문자
+layouts:
+  fep_std:
+    - {name: msg_type,  length: 4,  type: N}
+    - {name: txn_id,    length: 20, type: AN}
+    - {name: if_id,     length: 12, type: AN}
+    - {name: amount,    length: 12, type: N}
+    - {name: card_no,   length: 16, type: AN}
+    - {name: test_flag, length: 2,  type: AN}
+    - {name: resp_code, length: 2,  type: AN}
+    - {name: resp_msg,  length: 20, type: AN}
+
+# 인터페이스별 접속 정보. 시트의 '인터페이스 ID'로 찾고, 없으면 default를 쓴다.
+interfaces:
+  default:
+    protocol: tcp           # tcp(4자리 길이헤더 + 고정길이) | http(JSON POST)
+    host: 127.0.0.1
+    port: 9100
+    length_header: 4
+    request_layout: fep_std
+    response_layout: fep_std
+  "IF-EAI-*":               # 와일드카드: EAI 인터페이스는 모두 HTTP. {IF_ID}는 인터페이스 ID로 바뀐다
+    protocol: http
+    url: http://127.0.0.1:9102/if/{IF_ID}
+  # IF-FEP-001:
+  #   protocol: tcp
+  #   host: 10.10.1.21
+  #   port: 7001
+  #   request_layout: fep_std
+  # IF-EAI-001:
+  #   protocol: http
+  #   url: http://eai-test:8080/if/IF-EAI-001
+
+# JMeter/k6 스크립트 생성 (export-load)
+loadgen:
+  default_data: {amount: 10000}   # 인터페이스에 '정상' 케이스 요청 데이터가 없을 때 쓸 값
+  also_ok_codes: ["51"]           # 부하 중 정상으로 볼 업무 응답코드 (success_codes에 더해서)
+
+# 3단계 성능 테스트
+performance:
+  target_tps: 100           # 시트의 '목표 TPS (피크)' 값이 우선
+  concurrency: 50           # 동시 연결 수
+  mix:                      # 거래 구성비. expect = 정상으로 볼 응답코드 (기본 success_codes)
+    - {if_id: default, weight: 8, data: {amount: 10000}}
+    - {if_id: default, weight: 2, data: {amount: 50000, test_flag: E1}, expect: ["51"]}   # 업무 거절은 오류가 아님
+  # cpu_command: "ssh fep01 \"top -bn1 | awk '/Cpu/ {print 100-$8}'\""
+  scenarios:
+    PT-08:                  # 대외기관 응답 지연
+      before: {type: sim, command: "DELAY 1500", admin: "127.0.0.1:9101"}
+      after:  {type: sim, command: "NORMAL", admin: "127.0.0.1:9101"}
+    PT-10:                  # 부하 중 메타 배포
+      during: {type: sleep, seconds: 1}
+      # during: {type: shell, command: "curl -X POST http://meta-test/api/deploy/IF-FEP-001"}
+
+# 4단계 장애·복구 테스트
+failover:
+  warmup_sec: 3
+  settle_sec: 3
+  fault_sec: 5
+  recovery_wait_sec: 60
+  # load_tps: 50            # 지정하지 않으면 시트의 '부하 조건'(목표 TPS의 50%)
+  db:                       # 거래 원장 대사 (모의 서버는 SQLite)
+    driver: sqlite3         # 실제 환경 예: oracledb / pymysql / psycopg2
+    connect: {database: sample-server/data/fep-ledger.db}
+    query: "SELECT txn_id, status FROM ledger WHERE txn_id IN ({ids})"
+    final_statuses: [APPROVED, REJECTED, CANCELLED]   # PENDING·UNKNOWN 은 '상태 불명'
+  scenarios:
+    DR-02:                  # 대외기관 무응답: FEP가 기관 타임아웃 → UNKNOWN → 재조회로 확정되는지
+      inject:  {type: sim, command: "BLACKHOLE", admin: "127.0.0.1:9201"}
+      recover: {type: sim, command: "NORMAL", admin: "127.0.0.1:9201"}
+    DR-05:                  # 대외기관 회선 단절: FEP가 91(기관 연결 불가)로 즉시 거절하는지
+      inject:  {type: sim, command: "DOWN", admin: "127.0.0.1:9201"}
+      recover: {type: sim, command: "UP", admin: "127.0.0.1:9201"}
+    DR-01:                  # 대외 회선 단절
+      inject:  {type: sim, command: "DOWN", admin: "127.0.0.1:9101"}
+      recover: {type: sim, command: "UP", admin: "127.0.0.1:9101"}
+    DR-03:                  # 처리 중 프로세스 종료: 처리는 됐지만 응답이 끊김 → 재전송으로 확정
+      inject:  {type: sim, command: "DROPREPLY", admin: "127.0.0.1:9101"}
+      recover: {type: sim, command: "NORMAL", admin: "127.0.0.1:9101"}
+    DR-11:                  # 내부 네트워크 지연
+      inject:  {type: sim, command: "DELAY 4000", admin: "127.0.0.1:9101"}
+      recover: {type: sim, command: "NORMAL", admin: "127.0.0.1:9101"}
+    # DR-04:                # 실제 환경 예: 서버 다운은 운영자가 직접
+    #   inject:  {type: manual, message: "FEP 액티브 노드 전원을 내린 뒤 Enter"}
+    #   recover: {type: manual, message: "노드를 다시 올린 뒤 Enter"}
+
+# simulator 항목은 샘플 서버에서는 쓰지 않는다 (python -m metatest simulate 를 띄우지 말 것: 포트 충돌)

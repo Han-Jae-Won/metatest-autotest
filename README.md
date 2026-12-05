@@ -37,6 +37,12 @@ python -m metatest all -c config.yaml -x 테스트.xlsx --scale 0.005   # 창 2:
 `--scale 0.005`는 성능 시나리오의 지속 시간(30분, 1시간 등)을 0.5%로 줄여 시험 삼아 돌리는 옵션입니다.
 실제 측정 때는 빼고 실행하세요.
 
+## 샘플 FEP·EAI 서버 (Spring Boot)
+
+모의 서버보다 실제에 가까운 대상이 필요하면 `sample-server/`의 Java 서버를 씁니다.
+FEP(9100)가 가상 대외기관(9200)으로 실제 중계하고, 원장 DB·중복 체크·타임아웃 후 재조회·망취소·전문 로그를 갖췄습니다.
+포트와 관리 명령이 모의 서버와 같아 툴은 `-c config.sample-server.yaml`만 바꿔 돌립니다. 자세한 내용은 [sample-server/README.md](sample-server/README.md).
+
 ## 2단계: 케이스 자동화 정의
 
 테스트케이스 시트의 두 열을 채우면 그 케이스는 자동 수행됩니다. 비워 둔 케이스는 수동 케이스로 보고 건너뜁니다.

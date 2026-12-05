@@ -5,3 +5,6 @@ ledger.db*
 results/
 *_백업_*.xlsx
 run/
+sample-server/target/
+sample-server/data/
+sample-server/logs/

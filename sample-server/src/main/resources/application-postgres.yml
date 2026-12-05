@@ -1,0 +1,12 @@
+# PostgreSQL 사용: --spring.profiles.active=postgres  (docker-compose.yml 참고)
+spring:
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/fep}
+    username: ${DB_USER:fep}
+    password: ${DB_PASSWORD:fep}
+    driver-class-name: org.postgresql.Driver
+    hikari:
+      maximum-pool-size: 20
+  sql:
+    init:
+      platform: postgresql

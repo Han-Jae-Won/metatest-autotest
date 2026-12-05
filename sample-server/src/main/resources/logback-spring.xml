@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 로그 파일: logs/{role}-app.log (처리 흐름), logs/{role}-message.log (전문 원문). role = fep | inst -->
+<configuration>
+    <springProperty name="ROLE" source="app.role" defaultValue="fep"/>
+    <property name="PATTERN" value="%d{yyyy-MM-dd HH:mm:ss.SSS} %-5level [%thread] [%X{txn:-}] %logger{20} - %msg%n"/>
+
+    <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder><pattern>${PATTERN}</pattern><charset>UTF-8</charset></encoder>
+    </appender>
+
+    <appender name="APP" class="ch.qos.logback.core.rolling.RollingFileAppender">
+        <file>logs/${ROLE}-app.log</file>
+        <rollingPolicy class="ch.qos.logback.core.rolling.TimeBasedRollingPolicy">
+            <fileNamePattern>logs/${ROLE}-app.%d{yyyy-MM-dd}.log</fileNamePattern>
+            <maxHistory>14</maxHistory>
+        </rollingPolicy>
+        <encoder><pattern>${PATTERN}</pattern><charset>UTF-8</charset></encoder>
+    </appender>
+
+    <appender name="MSGFILE" class="ch.qos.logback.core.rolling.RollingFileAppender">
+        <file>logs/${ROLE}-message.log</file>
+        <rollingPolicy class="ch.qos.logback.core.rolling.TimeBasedRollingPolicy">
+            <fileNamePattern>logs/${ROLE}-message.%d{yyyy-MM-dd}.log</fileNamePattern>
+            <maxHistory>14</maxHistory>
+        </rollingPolicy>
+        <encoder><pattern>%d{HH:mm:ss.SSS} [%thread] %msg%n</pattern><charset>UTF-8</charset></encoder>
+    </appender>
+    <appender name="ASYNC_MSG" class="ch.qos.logback.classic.AsyncAppender">
+        <appender-ref ref="MSGFILE"/>
+        <queueSize>8192</queueSize>
+        <discardingThreshold>0</discardingThreshold>
+    </appender>
+
+    <logger name="MSG" level="INFO" additivity="false">
+        <appender-ref ref="ASYNC_MSG"/>
+    </logger>
+
+    <root level="INFO">
+        <appender-ref ref="CONSOLE"/>
+        <appender-ref ref="APP"/>
+    </root>
+</configuration>

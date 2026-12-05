@@ -1,0 +1,69 @@
+# ================================================================
+# 샘플 FEP·EAI 서버 설정 (기본 프로파일 = FEP + EAI)
+# 가상 대외기관은 --spring.profiles.active=institution 으로 따로 띄운다 (application-institution.yml)
+# ================================================================
+server:
+  port: 9102                 # EAI(HTTP JSON) + /actuator/health + /ledger 조회
+
+spring:
+  application:
+    name: sample-fep
+  threads:
+    virtual:
+      enabled: true          # 톰캣 요청도 가상 스레드로
+  datasource:
+    # 기본은 SQLite 파일. 테스트 툴(config.sample-server.yaml)이 같은 파일로 원장 대사를 한다.
+    url: jdbc:sqlite:./data/fep-ledger.db?journal_mode=WAL&synchronous=NORMAL&busy_timeout=10000
+    driver-class-name: org.sqlite.JDBC
+    hikari:
+      maximum-pool-size: 1   # SQLite는 쓰기가 1개씩이라 연결 1개로 직렬화 (다른 DB는 늘린다)
+      connection-timeout: 30000
+  sql:
+    init:
+      mode: always
+      platform: sqlite       # schema-sqlite.sql 실행 (postgresql / mysql 프로파일 참고)
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+
+app:
+  role: fep                  # 로그 파일 이름 앞부분 (logs/fep-*.log)
+  encoding: EUC-KR
+  length-header: 4
+  admin-bind: 127.0.0.1
+  # 전문 레이아웃: 테스트 툴 config 의 layouts.fep_std 와 같아야 한다
+  layout:
+    - {name: msg_type,  length: 4,  type: N}
+    - {name: txn_id,    length: 20, type: AN}
+    - {name: if_id,     length: 12, type: AN}
+    - {name: amount,    length: 12, type: N}
+    - {name: card_no,   length: 16, type: AN}
+    - {name: test_flag, length: 2,  type: AN}
+    - {name: resp_code, length: 2,  type: AN}
+    - {name: resp_msg,  length: 20, type: AN}
+  fep:
+    bind: 0.0.0.0
+    port: 9100
+    admin-port: 9101
+    institution-timeout-ms: 5000    # 툴 timeout_sec(3초)보다 길게: 툴이 먼저 TIMEOUT을 본다
+    timeout-action: INQUIRY         # INQUIRY(재조회로 확정) | NET_CANCEL(망취소)
+    resolver:
+      enabled: true
+      interval-ms: 10000
+      min-age-ms: 15000
+      batch-size: 50
+  institution:                      # FEP가 접속할 대외기관
+    host: 127.0.0.1
+    port: 9200
+    connect-timeout-ms: 1000
+    delay-flag-ms: 2000
+  eai:
+    backend-timeout-ms: 5000
+
+logging:
+  level:
+    root: INFO
+    com.sample.fep: INFO
