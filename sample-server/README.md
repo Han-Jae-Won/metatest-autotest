@@ -30,7 +30,7 @@ Java 21 필요.
 
 ```
 cd sample-server
-mvn package -DskipTests          # target/sample-fep-server.jar
+mvn package -DskipTests          # target/sample-fep-server.jar (사내망에서 Maven이 막히면 미리 빌드한 jar를 target 폴더에 넣는다)
 run-institution.bat              # 창 1: 가상 대외기관 (리눅스: ./run-institution.sh)
 run-fep.bat                      # 창 2: FEP + EAI
 ```
