@@ -22,11 +22,18 @@ def load_config(path):
 
 
 def interface_conf(cfg, if_id):
-    """인터페이스 ID로 설정을 찾는다. 없으면 'default' 항목을 쓴다."""
+    """인터페이스 ID로 설정을 찾는다. 정확한 ID → 와일드카드(예: IF-EAI-*) → default 순서.
+    url 안의 {IF_ID}는 인터페이스 ID로 바뀐다."""
+    import fnmatch
     ifs = cfg["interfaces"]
-    conf = ifs.get(if_id) or ifs.get("default")
+    conf = ifs.get(if_id)
+    if conf is None:
+        conf = next((v for k, v in ifs.items() if any(ch in k for ch in "*?[") and fnmatch.fnmatch(if_id, k)), None)
+    conf = conf or ifs.get("default")
     if conf is None:
         raise KeyError(f"설정에 인터페이스 '{if_id}'(또는 default)가 없습니다")
     merged = dict(cfg["defaults"])
     merged.update(conf)
+    if "url" in merged:
+        merged["url"] = merged["url"].replace("{IF_ID}", if_id)
     return merged

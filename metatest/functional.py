@@ -7,6 +7,7 @@
   _mode     normal(기본) | duplicate(같은 전문 2회) | retransmit(재전송) | cancel(원거래 후 취소) | malformed(포맷 오류)
   _retries  retransmit 모드의 재전송 횟수 (기본 1)
   _max_ms   응답시간 상한(ms). 넘으면 실패
+  burst     같은 거래 _count건(기본 20)을 동시에 발사. 기대 응답코드 BURST_OK (이중 처리 없음)
 """
 import asyncio
 import json
@@ -20,6 +21,13 @@ COL_REQ, COL_EXP = "요청 데이터", "기대 응답코드"
 
 
 async def run_case(cfg, if_id, data, log):
+    if data.get("_mode") == "burst":
+        from .burst import fire
+        from .transport import Result
+        b = await fire(cfg, if_id, data, int(data.get("_count", 20)), log)
+        code_f = cfg.get("protocol_fields", {}).get("code_field", "resp_code")
+        res = Result("OK", {code_f: b["verdict"]}, b["spread_ms"], detail=b["summary"])
+        return res, [], {"txn_id": b["txn_id"]}
     conf = interface_conf(cfg, if_id)
     client = make_client(conf, cfg["layouts"])
     p = cfg.get("protocol_fields", {})

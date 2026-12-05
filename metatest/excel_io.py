@@ -73,11 +73,27 @@ class Table:
 
 
 class Book:
-    def __init__(self, path):
-        self.path = path
-        self.wb = openpyxl.load_workbook(path)
-        self.wb_val = openpyxl.load_workbook(path, data_only=True)
+    """테스트 문서. path가 .xlsx면 openpyxl(또는 --excel-com), 폴더면 CSV 모음으로 연다."""
+
+    def __init__(self, path, com=False):
+        from . import backends as B
+        self.path, self.kind = path, "xlsx"
         self._backed_up = False
+        if os.path.isdir(path):
+            self.kind = "csv"
+            self.wb = self.wb_val = B.CsvWorkbook(path)
+        elif com:
+            self.kind = "com"
+            self.wb = self.wb_val = B.ComWorkbook(path)
+        else:
+            reason = B.diagnose(path)
+            if reason:
+                raise B.DrmError(reason + "\n" + B.DRM_HELP)
+            try:
+                self.wb = openpyxl.load_workbook(path)
+                self.wb_val = openpyxl.load_workbook(path, data_only=True)
+            except Exception as e:
+                raise B.DrmError(f"엑셀을 읽지 못했습니다: {type(e).__name__}: {e}\n" + B.DRM_HELP)
 
     def has_sheet(self, name):
         return name in self.wb.sheetnames
@@ -110,12 +126,61 @@ class Book:
 
     def save(self, out_path=None, backup=True):
         out_path = out_path or self.path
+        if self.kind == "csv":
+            if backup and not self._backed_up and out_path == self.path:
+                stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+                shutil.copytree(self.path, f"{self.path.rstrip(os.sep)}_백업_{stamp}")
+            self._backed_up = True
+            self.wb.save(out_path)
+            return out_path
+        if self.kind == "com":
+            self.wb.save(None if out_path == self.path else out_path)
+            return out_path
         if backup and not self._backed_up and os.path.exists(out_path):
             stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
             shutil.copy2(out_path, f"{os.path.splitext(out_path)[0]}_백업_{stamp}.xlsx")
         self._backed_up = True
         self.wb.save(out_path)
         return out_path
+
+    def close(self):
+        if self.kind == "com":
+            self.wb.close()
+
+
+def export_csv(xlsx, folder):
+    """읽을 수 있는 .xlsx를 시트별 CSV(계산된 값)로 내보낸다."""
+    from .backends import _fmt
+    wb = openpyxl.load_workbook(xlsx, data_only=True)
+    os.makedirs(folder, exist_ok=True)
+    import csv
+    for ws in wb.worksheets:
+        with open(os.path.join(folder, ws.title + ".csv"), "w", encoding="utf-8-sig", newline="") as f:
+            w = csv.writer(f)
+            for row in ws.iter_rows(values_only=True):
+                w.writerow([_fmt(v) for v in row])
+    return wb.sheetnames
+
+
+def import_csv(folder, xlsx, out=None):
+    """CSV 폴더의 값을 .xlsx에 합친다. 수식이 있는 칸은 건드리지 않는다."""
+    from .backends import CsvWorkbook
+    src = CsvWorkbook(folder)
+    wb = openpyxl.load_workbook(xlsx)
+    changed = 0
+    for name in src.sheetnames:
+        if name not in wb.sheetnames:
+            continue
+        ws, s = wb[name], src[name]
+        for (r, c), v in s.grid.items():
+            cell = ws.cell(r, c)
+            if isinstance(cell.value, str) and cell.value.startswith("="):
+                continue
+            if cell.value != v and not (cell.value is not None and str(cell.value) == str(v)):
+                cell.value = v
+                changed += 1
+    wb.save(out or xlsx)
+    return changed
 
 
 def find_input(inputs, *keywords, default=None):

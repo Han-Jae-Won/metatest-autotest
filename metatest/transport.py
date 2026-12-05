@@ -68,7 +68,8 @@ class TcpClient:
                 pass
             self._rw = None
 
-    async def send(self, fields, raw_body=None):
+    async def send(self, fields, raw_body=None, gate=None):
+        """gate(asyncio.Event)를 주면 연결·전문 준비까지 마친 뒤 gate가 열릴 때 동시에 보낸다."""
         sent_at = time.time()
         t0 = time.perf_counter()
         try:
@@ -77,6 +78,9 @@ class TcpClient:
             return Result("BUILD_ERROR", detail=str(e), sent_at=sent_at)
         try:
             reader, writer = await self._conn()
+            if gate is not None:
+                await gate.wait()
+                sent_at, t0 = time.time(), time.perf_counter()
             writer.write(frame(body, self.hlen))
             await writer.drain()
             data = await asyncio.wait_for(
@@ -113,7 +117,9 @@ class HttpClient:
         with urllib.request.urlopen(req, timeout=self.timeout) as r:
             return json.loads(r.read().decode() or "{}")
 
-    async def send(self, fields, raw_body=None):
+    async def send(self, fields, raw_body=None, gate=None):
+        if gate is not None:
+            await gate.wait()
         sent_at = time.time()
         t0 = time.perf_counter()
         try:

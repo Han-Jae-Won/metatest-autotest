@@ -7,6 +7,12 @@
   python -m metatest performance -c config.yaml -x 테스트.xlsx --scale 0.01   3단계 성능 테스트
   python -m metatest failover  -c config.yaml -x 테스트.xlsx         4단계 장애·복구 테스트
   python -m metatest all       -c config.yaml -x 테스트.xlsx         generate → 2 → 3 → 4
+  python -m metatest burst     -c config.yaml --if IF-FEP-001 -n 30 --data "{\"amount\": 10000}"   동일 거래 동시 발사
+  python -m metatest export-load -c config.yaml -x 테스트.xlsx --out-dir loadtest   JMeter .jmx / k6 스크립트 생성
+  python -m metatest export-csv -x 테스트.xlsx --csv-dir csv폴더       (DRM 대응) 엑셀 → 시트별 CSV
+  python -m metatest import-csv -x 테스트.xlsx --csv-dir csv폴더       (DRM 대응) CSV 결과 → 엑셀
+
+DRM: -x에 CSV 폴더를 주면 CSV로 처리하고, --excel-com을 주면 Windows의 Excel로 직접 열어 처리한다.
 
 결과는 같은 엑셀 파일에 채워지고(실행 전 백업 생성), results 폴더에 실행 보고서(.md)와 상세 기록(.json)이 남는다.
 """
@@ -23,16 +29,49 @@ from .excel_io import Book
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="metatest", description="메타시스템 인터페이스 자동 테스트 툴")
-    ap.add_argument("command", choices=["simulate", "generate", "functional", "performance", "failover", "all"])
-    ap.add_argument("-c", "--config", required=True, help="설정 파일 (.yaml/.json)")
+    ap.add_argument("command", choices=["simulate", "generate", "functional", "performance", "failover", "all",
+                                                "burst", "export-load", "export-csv", "import-csv"])
+    ap.add_argument("-c", "--config", help="설정 파일 (.yaml/.json)")
     ap.add_argument("-x", "--excel", help="테스트 엑셀 파일 (Claude 시트에서 내려받은 .xlsx)")
     ap.add_argument("-o", "--out", help="결과를 다른 파일에 저장 (기본: 입력 파일에 덮어쓰고 백업 생성)")
     ap.add_argument("--only", help="수행할 ID만 (쉼표 구분, 예: TC-FEP-001,PT-03)")
     ap.add_argument("--pending", action="store_true", help="2단계: 성공 처리된 케이스는 건너뜀")
     ap.add_argument("--scale", type=float, default=1.0, help="3단계: 지속 시간 배율 (예: 0.01 = 1%로 줄여 시험 실행)")
     ap.add_argument("--results-dir", default="results")
+    ap.add_argument("--excel-com", action="store_true", help="DRM 파일: Windows의 Excel로 직접 열어 처리 (pywin32 필요)")
+    ap.add_argument("--csv-dir", help="export-csv/import-csv: CSV 폴더")
+    ap.add_argument("--if", dest="if_id", help="burst: 인터페이스 ID")
+    ap.add_argument("-n", type=int, default=30, help="burst: 동시 발사 건수 (기본 30)")
+    ap.add_argument("--data", default="{}", help='burst: 요청 데이터 JSON (예: {"amount": 10000})')
+    ap.add_argument("--out-dir", default="loadtest", help="export-load: 스크립트 저장 폴더")
+    ap.add_argument("--tool", default="jmeter,k6", help="export-load: jmeter,k6 중 선택")
+    ap.add_argument("--burst-if", help="export-load: 동시 발사 .jmx를 만들 인터페이스 (기본: 첫 번째)")
+    ap.add_argument("--burst-n", type=int, default=30, help="export-load: 동시 발사 스레드 수")
+    ap.add_argument("--modes", default="동기", help="export-load: 포함할 연동 방식 (쉼표, 예: 동기,비동기)")
     a = ap.parse_args(argv)
+
+    if a.command in ("export-csv", "import-csv"):
+        from .excel_io import export_csv, import_csv
+        if not (a.excel and a.csv_dir):
+            ap.error("-x 엑셀 파일과 --csv-dir 폴더가 필요합니다")
+        if a.command == "export-csv":
+            export_csv(a.excel, a.csv_dir)
+            print(f"CSV 저장: {a.csv_dir}")
+        else:
+            n = import_csv(a.csv_dir, a.excel, a.out)
+            print(f"엑셀 저장: {a.out or a.excel} (바뀐 칸 {n}개)")
+        return 0
+    if not a.config:
+        ap.error("-c/--config 설정 파일이 필요합니다")
     cfg = load_config(a.config)
+
+    if a.command == "burst":
+        from .burst import fire
+        if not a.if_id:
+            ap.error("--if 인터페이스 ID가 필요합니다")
+        s = asyncio.run(fire(cfg, a.if_id, json.loads(a.data), a.n))
+        print(json.dumps({k: v for k, v in s.items() if k != "summary"}, ensure_ascii=False))
+        return 0 if s["verdict"] == "BURST_OK" else 1
 
     if a.command == "simulate":
         from .simulator import serve
@@ -44,8 +83,24 @@ def main(argv=None):
     if not a.excel:
         ap.error("-x/--excel 엑셀 파일이 필요합니다")
 
+    from .backends import DrmError
+    try:
+        book = Book(a.excel, com=a.excel_com)
+    except DrmError as e:
+        print(e, file=sys.stderr)
+        return 2
+    try:
+        if a.command == "export-load":
+            from .loadgen import export
+            export(cfg, book, a.out_dir, tuple(a.tool.split(",")), a.burst_if, a.burst_n, tuple(a.modes.split(",")))
+            return 0
+        return run_steps(a, cfg, book)
+    finally:
+        book.close()
+
+
+def run_steps(a, cfg, book):
     only = set(a.only.split(",")) if a.only else None
-    book = Book(a.excel)
     report = {"started": dt.datetime.now().isoformat(timespec="seconds"), "excel": a.excel, "steps": {}}
     steps = ["generate", "functional", "performance", "failover"] if a.command == "all" else [a.command]
     for step in steps:

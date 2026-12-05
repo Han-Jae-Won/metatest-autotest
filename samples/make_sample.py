@@ -28,6 +28,7 @@ rows = [
     ("TC-FEP-007", "예외", "중복 수신", {"amount": 10000, "_mode": "duplicate"}, "94"),
     ("TC-FEP-010", "예외", "타임아웃 후 재전송", {"amount": 10000, "test_flag": "TO", "_mode": "retransmit"}, "00"),
     ("TC-FEP-012", "오류", "재전송 허용 횟수 초과", {"amount": 10000, "test_flag": "TA", "_mode": "retransmit", "_retries": 3}, "TIMEOUT"),
+    ("TC-FEP-020", "중복", "같은 거래 30건 동시 발사 (이중 승인 없음)", {"amount": 10000, "_mode": "burst", "_count": 30}, "BURST_OK"),
     ("TC-FEP-099", "정상", "일부러 틀린 기대값 (결함 자동 등록 확인용)", {"amount": 10000}, "05"),
     ("TC-FEP-011", "예외", "재전송 중 원응답 도착 (수동)", None, None),
 ]

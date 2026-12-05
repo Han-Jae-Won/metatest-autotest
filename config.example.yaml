@@ -20,6 +20,7 @@ protocol_fields:
   cancel_msg_type: "0420"
   code_field: resp_code
   success_codes: ["00"]
+  duplicate_codes: ["94"]   # 같은 거래고유번호 재요청 시 기관이 돌려주는 중복 거절 코드 (동시 발사 판정용)
 
 # 전문 레이아웃: 메타시스템의 전문 레이아웃 정의를 옮겨 적는다. type N=숫자, AN=문자
 layouts:
@@ -42,6 +43,9 @@ interfaces:
     length_header: 4
     request_layout: fep_std
     response_layout: fep_std
+  "IF-EAI-*":               # 와일드카드: EAI 인터페이스는 모두 HTTP. {IF_ID}는 인터페이스 ID로 바뀐다
+    protocol: http
+    url: http://127.0.0.1:9102/if/{IF_ID}
   # IF-FEP-001:
   #   protocol: tcp
   #   host: 10.10.1.21
@@ -50,6 +54,11 @@ interfaces:
   # IF-EAI-001:
   #   protocol: http
   #   url: http://eai-test:8080/if/IF-EAI-001
+
+# JMeter/k6 스크립트 생성 (export-load)
+loadgen:
+  default_data: {amount: 10000}   # 인터페이스에 '정상' 케이스 요청 데이터가 없을 때 쓸 값
+  also_ok_codes: ["51"]           # 부하 중 정상으로 볼 업무 응답코드 (success_codes에 더해서)
 
 # 3단계 성능 테스트
 performance:
@@ -98,5 +107,6 @@ simulator:
   host: 127.0.0.1
   port: 9100
   admin_port: 9101
+  http_port: 9102           # EAI(HTTP JSON) 모의 엔드포인트
   layout: fep_std
   ledger: ledger.db

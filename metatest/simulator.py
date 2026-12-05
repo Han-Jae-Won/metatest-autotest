@@ -4,7 +4,7 @@
 - 거래 원장: SQLite 파일 (ledger 테이블) → 4단계 대사에 쓰인다
 - test_flag 필드:  E1=오류 응답(51), TO=처리하고 응답 안 함, TA=처리도 응답도 안 함, DL=2초 지연
 - msg_type: 0200 승인, 0201 재전송(원거래 결과 회신), 0420 취소
-- 관리 포트(텍스트 한 줄 명령): NORMAL | DOWN | UP | BLACKHOLE | DELAY <ms> | DROPREPLY | BUGDUP(원장 이중 기록) | STATUS
+- 관리 포트(텍스트 한 줄 명령): NORMAL | DOWN | UP | BLACKHOLE | DELAY <ms> | DROPREPLY | BUGDUP(원장 이중 기록) | RACEDUP(동시 요청 이중 승인) | STATUS
 """
 import asyncio
 import sqlite3
@@ -83,7 +83,17 @@ class Sim:
                     f = L.parse(self.layout, body, self.enc)
                     if f.get("test_flag") == "DL":
                         await asyncio.sleep(2)
-                    out = self.process(f)
+                    if self.mode == "RACEDUP" and f.get("msg_type", "0200") == "0200" and not f.get("test_flag"):
+                        # 결함 흉내: 중복 확인과 기록 사이에 틈이 있어 동시 요청이 모두 승인된다
+                        seen = self._find(f.get("txn_id", ""))
+                        await asyncio.sleep(0.02)
+                        if seen:
+                            out = ("94", "중복 거래")
+                        else:
+                            self._insert(f, "APPROVED", "00")
+                            out = ("00", "정상 승인")
+                    else:
+                        out = self.process(f)
                 if out is None:
                     continue
                 if self.delay_ms:
@@ -125,7 +135,7 @@ class Sim:
         elif cmd in ("UP", "NORMAL"):
             self.mode, self.delay_ms = "NORMAL", 0
             await self.start()
-        elif cmd in ("BLACKHOLE", "DROPREPLY", "BUGDUP"):
+        elif cmd in ("BLACKHOLE", "DROPREPLY", "BUGDUP", "RACEDUP"):
             self.mode = cmd
         elif cmd == "DELAY":
             self.delay_ms = int(line[1]) if len(line) > 1 else 3000
@@ -135,10 +145,39 @@ class Sim:
         writer.close()
 
 
+async def http_handler(sim, reader, writer):
+    """POST /if/<인터페이스ID> 에 JSON 필드를 받으면 같은 규칙으로 처리해 JSON으로 응답 (EAI·k6 시험용)."""
+    import json
+    try:
+        head = await reader.readuntil(b"\r\n\r\n")
+        lines = head.decode("latin-1").split("\r\n")
+        n = next((int(l.split(":", 1)[1]) for l in lines if l.lower().startswith("content-length:")), 0)
+        body = json.loads((await reader.readexactly(n)).decode() or "{}") if n else {}
+        body = {k: str(v) for k, v in body.items()}
+        if sim.server is None or sim.mode == "BLACKHOLE":
+            await asyncio.sleep(3600)
+        out = sim.process(body)
+        if out is None:
+            await asyncio.sleep(3600)
+        if sim.delay_ms:
+            await asyncio.sleep(sim.delay_ms / 1000)
+        body["resp_code"], body["resp_msg"] = out
+        data = json.dumps(body, ensure_ascii=False).encode()
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n"
+                     + f"Content-Length: {len(data)}\r\nConnection: close\r\n\r\n".encode() + data)
+        await writer.drain()
+    except Exception:
+        pass
+    finally:
+        writer.close()
+
+
 async def serve(cfg):
     sim = Sim(cfg)
     await sim.start()
     adm = await asyncio.start_server(sim.admin, sim.host, sim.admin_port)
-    print(f"모의 서버 시작: 전문 {sim.host}:{sim.port}, 관리 {sim.host}:{sim.admin_port}")
+    hp = int(cfg.get("simulator", {}).get("http_port", 9102))
+    await asyncio.start_server(lambda r, w: http_handler(sim, r, w), sim.host, hp)
+    print(f"모의 서버 시작: 전문 {sim.host}:{sim.port}, HTTP {sim.host}:{hp}, 관리 {sim.host}:{sim.admin_port}")
     async with adm:
         await adm.serve_forever()

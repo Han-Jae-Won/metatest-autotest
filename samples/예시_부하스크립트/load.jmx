@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<jmeterTestPlan version="1.2" properties="5.0" jmeter="5.6.3"><hashTree><TestPlan guiclass="TestPlanGui" testclass="TestPlan" testname="메타시스템 인터페이스 혼합 부하 (2개, 목표 200TPS)" enabled="true"><boolProp name="TestPlan.functional_mode">false</boolProp><boolProp name="TestPlan.serialize_threadgroups">true</boolProp><elementProp name="TestPlan.user_defined_variables" elementType="Arguments" guiclass="ArgumentsPanel" testclass="Arguments" enabled="true"><collectionProp name="Arguments.arguments"/></elementProp></TestPlan><hashTree><ThreadGroup guiclass="ThreadGroupGui" testclass="ThreadGroup" testname="부하 - 인터페이스 혼합" enabled="true"><stringProp name="ThreadGroup.on_sample_error">continue</stringProp><elementProp name="ThreadGroup.main_controller" elementType="LoopController" guiclass="LoopControlPanel" testclass="LoopController" enabled="true"><boolProp name="LoopController.continue_forever">false</boolProp><stringProp name="LoopController.loops">-1</stringProp></elementProp><stringProp name="ThreadGroup.num_threads">${__P(threads,50)}</stringProp><stringProp name="ThreadGroup.ramp_time">${__P(rampup,10)}</stringProp><boolProp name="ThreadGroup.scheduler">true</boolProp><stringProp name="ThreadGroup.duration">${__P(duration,600)}</stringProp><stringProp name="ThreadGroup.delay">0</stringProp><boolProp name="ThreadGroup.same_user_on_next_iteration">true</boolProp></ThreadGroup><hashTree><ConstantThroughputTimer guiclass="TestBeanGUI" testclass="ConstantThroughputTimer" testname="목표 TPS (-Jtps)" enabled="true"><intProp name="calcMode">2</intProp><stringProp name="throughput">${__jexl3(${__P(tps,200)} * 60)}</stringProp></ConstantThroughputTimer><hashTree/><SwitchController guiclass="SwitchControlGui" testclass="SwitchController" testname="인터페이스 무작위 선택" enabled="true"><stringProp name="SwitchController.value">${__Random(0,1)}</stringProp></SwitchController><hashTree><JSR223Sampler guiclass="TestBeanGUI" testclass="JSR223Sampler" testname="IF-FEP-001 승인 요청" enabled="true"><stringProp name="scriptLanguage">groovy</stringProp><stringProp name="parameters"></stringProp><stringProp name="filename"></stringProp><stringProp name="cacheKey">true</stringProp><stringProp name="script">def CFG_JSON = '''{"if_id": "IF-FEP-001", "host": "127.0.0.1", "port": 9100, "encoding": "euc-kr", "length_header": 4, "timeout_ms": 3000, "layout": [{"name": "msg_type", "length": 4, "type": "N"}, {"name": "txn_id", "length": 20, "type": "AN"}, {"name": "if_id", "length": 12, "type": "AN"}, {"name": "amount", "length": 12, "type": "N"}, {"name": "card_no", "length": 16, "type": "AN"}, {"name": "test_flag", "length": 2, "type": "AN"}, {"name": "resp_code", "length": 2, "type": "AN"}, {"name": "resp_msg", "length": 20, "type": "AN"}], "resp_length": 88, "code_offset": 66, "code_length": 2, "fields": {"amount": 10000}, "txn_id_field": "txn_id", "txn_id_length": 20, "if_id_field": "if_id", "msg_type_field": "msg_type", "msg_type": "0200", "expect": ["00", "51"], "dup_codes": ["94"], "burst": false}'''
+
+import groovy.json.JsonSlurper
+def C = new JsonSlurper().parseText(CFG_JSON)
+def enc = C.encoding
+def f = [:]; f.putAll(C.fields)
+def tidLen = C.txn_id_length as int
+if (C.burst) {
+    f[C.txn_id_field] = props.get('BURST_TXN')
+} else if (!f[C.txn_id_field] || f[C.txn_id_field] == '{AUTO}') {
+    long r = Math.abs(java.util.concurrent.ThreadLocalRandom.current().nextLong()) % 10000000L
+    f[C.txn_id_field] = String.format('%013d%07d', System.currentTimeMillis(), r).take(tidLen).padRight(tidLen, '0')
+}
+if (C.if_id_field &amp;&amp; !f[C.if_id_field]) f[C.if_id_field] = C.if_id
+if (C.msg_type_field &amp;&amp; !f[C.msg_type_field]) f[C.msg_type_field] = C.msg_type
+def bos = new ByteArrayOutputStream()
+C.layout.each { fd -&gt;
+    int n = fd.length as int
+    String v = (f[fd.name] ?: fd['default'] ?: '').toString()
+    byte[] b
+    if ((fd.type ?: 'AN').toUpperCase() == 'N') b = v.padLeft(n, '0').getBytes(enc)
+    else { b = v.getBytes(enc); if (b.length &lt; n) b = (v + ' ' * (n - b.length)).getBytes(enc) }
+    bos.write(b, 0, Math.min(b.length, n))
+}
+byte[] body = bos.toByteArray()
+int hl = C.length_header as int
+byte[] hdr = hl &gt; 0 ? String.format('%0' + hl + 'd', body.length).getBytes('US-ASCII') : new byte[0]
+String key = 'SOCK_' + C.host + ':' + C.port
+def sock = C.burst ? null : vars.getObject(key)
+try {
+    if (sock == null || sock.isClosed()) {
+        sock = new Socket(); sock.connect(new InetSocketAddress(C.host as String, C.port as int), C.timeout_ms as int)
+        sock.setSoTimeout(C.timeout_ms as int); sock.setTcpNoDelay(true)
+        if (!C.burst) vars.putObject(key, sock)
+    }
+    SampleResult.setSamplerData(new String(hdr, 'US-ASCII') + new String(body, enc))
+    def out = sock.getOutputStream(); out.write(hdr); out.write(body); out.flush()
+    def din = new DataInputStream(sock.getInputStream())
+    int rn = C.resp_length as int
+    if (hl &gt; 0) { byte[] h = new byte[hl]; din.readFully(h); rn = Integer.parseInt(new String(h, 'US-ASCII').trim()) }
+    byte[] resp = new byte[rn]; din.readFully(resp)
+    if (C.burst) sock.close()
+    String code = new String(resp, C.code_offset as int, C.code_length as int, enc).trim()
+    SampleResult.setResponseData(new String(resp, enc), enc)
+    SampleResult.setResponseCode(code)
+    boolean ok = (C.expect as List).contains(code)
+    if (C.burst) {
+        synchronized (props) {
+            String k = ok ? 'BURST_OK_CNT' : ('BURST_' + code)
+            props.put(k, ((props.get(k) ?: 0) as int) + 1)
+        }
+        ok = ok || (C.dup_codes as List).contains(code)
+    }
+    SampleResult.setSuccessful(ok)
+    SampleResult.setResponseMessage(ok ? 'OK' : ('응답코드 ' + code))
+} catch (SocketTimeoutException e) {
+    try { sock?.close() } catch (ignored) {}; vars.remove(key)
+    SampleResult.setSuccessful(false); SampleResult.setResponseCode('TIMEOUT'); SampleResult.setResponseMessage(e.toString())
+} catch (Exception e) {
+    try { sock?.close() } catch (ignored) {}; vars.remove(key)
+    SampleResult.setSuccessful(false); SampleResult.setResponseCode('CONN_ERROR'); SampleResult.setResponseMessage(e.toString())
+}
+</stringProp></JSR223Sampler><hashTree/><HTTPSamplerProxy guiclass="HttpTestSampleGui" testclass="HTTPSamplerProxy" testname="IF-EAI-001 회원정보 조회" enabled="true"><boolProp name="HTTPSampler.postBodyRaw">true</boolProp><elementProp name="HTTPsampler.Arguments" elementType="Arguments"><collectionProp name="Arguments.arguments"><elementProp name="" elementType="HTTPArgument"><boolProp name="HTTPArgument.always_encode">false</boolProp><stringProp name="Argument.value">{"amount": 10000, "txn_id": "${__time(yyyyMMddHHmmssSSS)}${__Random(100,999)}", "if_id": "IF-EAI-001"}</stringProp><stringProp name="Argument.metadata">=</stringProp></elementProp></collectionProp></elementProp><stringProp name="HTTPSampler.domain">127.0.0.1</stringProp><stringProp name="HTTPSampler.port">9102</stringProp><stringProp name="HTTPSampler.protocol">http</stringProp><stringProp name="HTTPSampler.path">/if/IF-EAI-001</stringProp><stringProp name="HTTPSampler.method">POST</stringProp><stringProp name="HTTPSampler.contentEncoding">UTF-8</stringProp><intProp name="HTTPSampler.connect_timeout">3000</intProp><intProp name="HTTPSampler.response_timeout">3000</intProp></HTTPSamplerProxy><hashTree><HeaderManager guiclass="HeaderPanel" testclass="HeaderManager" testname="JSON" enabled="true"><collectionProp name="HeaderManager.headers"><elementProp name="" elementType="Header"><stringProp name="Header.name">Content-Type</stringProp><stringProp name="Header.value">application/json; charset=utf-8</stringProp></elementProp></collectionProp></HeaderManager><hashTree/><JSR223Assertion guiclass="TestBeanGUI" testclass="JSR223Assertion" testname="응답코드 확인" enabled="true"><stringProp name="scriptLanguage">groovy</stringProp><stringProp name="parameters"></stringProp><stringProp name="filename"></stringProp><stringProp name="cacheKey">true</stringProp><stringProp name="script">def j = new groovy.json.JsonSlurper().parseText(prev.getResponseDataAsString())
+def code = (j['resp_code'] ?: '').toString()
+if (!["00"].contains(code)) { AssertionResult.setFailure(true); AssertionResult.setFailureMessage('응답코드 ' + code) }
+</stringProp></JSR223Assertion><hashTree/></hashTree></hashTree></hashTree></hashTree></hashTree></jmeterTestPlan>
