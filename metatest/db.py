@@ -19,7 +19,7 @@ SHEET_IFS, SHEET_CASES, SHEET_DEFECTS, SHEET_PERF, SHEET_DR = "인터페이스�
 
 # 시트별: (키 열, 기본 열 목록, 자동 계산 열)
 SHEETS = {
-    SHEET_IFS: ("인터페이스 ID", ["인터페이스 ID", "인터페이스명", "구분", "대상 기관·시스템", "연계 방식", "요청 형식", "응답 형식", "요청 구조", "응답 구조",
+    SHEET_IFS: ("인터페이스 ID", ["인터페이스 ID", "인터페이스명", "구분", "대상 기관·시스템", "연계 방식", "요청 형식", "응답 형식", "요청 구조", "응답 구조", "대상 서버",
                               "메타 등록", "확인 상태",
                               "케이스 수", "성공 수", "커버리지"], ["케이스 수", "성공 수", "커버리지"]),
     SHEET_CASES: ("TC ID", ["TC ID", "테스트 단계", "구분", "인터페이스 ID", "대상(기관·시스템)", "시나리오 유형", "테스트 내용", "기대 결과",
@@ -171,6 +171,23 @@ class TestDB:
             if r.get("인터페이스 ID"):
                 out[str(r["인터페이스 ID"]).strip()] = (r.get("요청 형식") or None, r.get("응답 형식") or None)
         return out
+
+    def interface_servers(self, group=None):
+        """{인터페이스 ID: 대상 서버 이름} (빈 값은 빠짐 = 기본 서버)"""
+        out = {}
+        for r in self.rows(SHEET_IFS, group=group)[1]:
+            if r.get("인터페이스 ID") and str(r.get("대상 서버") or "").strip():
+                out[str(r["인터페이스 ID"]).strip()] = str(r["대상 서버"]).strip()
+        return out
+
+    def set_interface_server(self, rowids, name):
+        """인터페이스 목록 여러 행의 대상 서버를 한꺼번에 바꾼다 (빈 값 = 기본 서버)."""
+        self.add_column(SHEET_IFS, "대상 서버")
+        n = 0
+        for r in rowids:
+            n += self.con.execute(f"UPDATE {q(SHEET_IFS)} SET {q('대상 서버')}=? WHERE _row=?", (name or None, r)).rowcount
+        self.con.commit()
+        return n
 
     def columns(self, sheet):
         return [r[1] for r in self.con.execute(f"PRAGMA table_info({q(sheet)})") if r[1] != "_row"]
@@ -633,10 +650,8 @@ def is_db_path(p):
 
 
 # ====================================================================== 서버 대상 바꾸기
-def apply_server(cfg, srv):
-    """설정 파일 안의 127.0.0.1/localhost와 기본 포트(9100·9101·9102·9200·9201)를 등록된 서버 값으로 바꾼다."""
-    if not srv:
-        return cfg
+def remap(obj, srv):
+    """obj(설정 일부) 안의 127.0.0.1/localhost와 기본 포트(9100·9101·9102·9200·9201)를 서버 값으로 바꾼다 (제자리 수정)."""
     host = str(srv.get("호스트") or "127.0.0.1").strip()
     pmap = {}
     for k, d in DEFAULT_PORTS.items():
@@ -658,7 +673,7 @@ def apply_server(cfg, srv):
                 if o.get("port") is not None and int(o["port"]) in pmap:
                     o["port"] = pmap[int(o["port"])]
             for k, v in list(o.items()):
-                if k.startswith("_"):
+                if str(k).startswith("_"):
                     continue
                 o[k] = walk(v)
             return o
@@ -667,6 +682,54 @@ def apply_server(cfg, srv):
         if isinstance(o, str):
             return fix_str(o)
         return o
-    walk(cfg)
+    return walk(obj)
+
+
+def _keep_raw(cfg):
+    """서버로 바꾸기 전 설정 원본 (밑줄로 시작하는 키 제외)을 cfg["_raw"]에 한 번만 남긴다."""
+    import copy
+    if "_raw" not in cfg:
+        cfg["_raw"] = copy.deepcopy({k: v for k, v in cfg.items() if not str(k).startswith("_")})
+
+
+def server_view(cfg, if_ids):
+    """성능·장애 시나리오용: 거래 구성(if_ids)이 모두 같은 '대상 서버'(기본 서버가 아닌)를 쓰면,
+    설정 전체(장애 유발 관리 포트·원장 조회 주소 포함)를 그 서버로 바꾼 사본을 돌려준다. 아니면 cfg 그대로."""
+    import copy
+    m = cfg.get("_if_servers") or {}
+    ids = [i for i in if_ids if i]
+    if not ids or any(i not in m for i in ids) or len({m[i].get("이름") for i in ids}) != 1:
+        return cfg
+    srv = m[ids[0]]
+    view = remap(copy.deepcopy(cfg["_raw"]), srv)
+    view.update({k: v for k, v in cfg.items() if str(k).startswith("_")})
+    view["_server"] = srv.get("이름")
+    return view
+
+
+def apply_server(cfg, srv):
+    """설정 파일 전체를 등록된 서버(기본 대상)로 바꾼다. 인터페이스별 '대상 서버'용으로 원래 값을 _raw_interfaces에 남긴다."""
+    _keep_raw(cfg)
+    if not srv:
+        return cfg
+    remap(cfg, srv)
     cfg["_server"] = srv.get("이름")
     return cfg
+
+
+def apply_if_servers(cfg, db, mapping):
+    """{인터페이스 ID: 서버 이름} → cfg["_if_servers"] = {ID: 서버 정보}. 기본 서버와 같거나 없는 이름은 뺀다.
+    돌려주는 값: 등록되지 않은 서버 이름 목록"""
+    _keep_raw(cfg)
+    out, missing, cache = {}, [], {}
+    for iid, name in (mapping or {}).items():
+        if not name or name == cfg.get("_server"):
+            continue
+        if name not in cache:
+            cache[name] = db.server(name)
+        if cache[name]:
+            out[iid] = cache[name]
+        elif name not in missing:
+            missing.append(name)
+    cfg["_if_servers"] = out
+    return missing

@@ -49,7 +49,8 @@ async def fire(cfg, if_id, data, n=20, log=print):
         "spread_ms": round(spread_ms, 1),
     }
     s["other"] = n - s["approved"] - s["duplicate_rejected"] - s["no_answer"]
-    db = cfg.get("failover", {}).get("db")
+    from .db import server_view                  # 인터페이스의 '대상 서버' 원장을 본다
+    db = server_view(cfg, [if_id]).get("failover", {}).get("db")
     if db:
         from .failover import query_ledger
         try:
@@ -62,5 +63,5 @@ async def fire(cfg, if_id, data, n=20, log=print):
                     f"기타 {s['other']}, 무응답 {s['no_answer']}"
                     + (f", 원장 {s['ledger_rows']}건" if "ledger_rows" in s else "")
                     + f", 응답 완료까지 {s['spread_ms']:.0f}ms")
-    log(f"  {if_id}: {s['summary']} → {'이중 처리 없음' if ok else '이중 처리 의심'}")
+    log(f"  {if_id}: {s['summary']} → {'이중 처리 없음' if ok else ('응답 없음 (서버 연결·포트 확인)' if s['no_answer'] == n else '이중 처리 의심')}")
     return s

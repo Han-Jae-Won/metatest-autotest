@@ -128,7 +128,14 @@ def run(cfg, book, scale=1.0, only=None, log=print):
         duration = float(sc_conf.get("duration_sec") or parse_duration(dur_text))
         ramp = parse_ramp(dur_text)
         log(f"  {sid}: 목표 {target * level:.0f}TPS, {duration * scale:.0f}초" + (" (단계 증가)" if ramp else ""))
-        s, note = asyncio.run(run_scenario(cfg, sc_conf, target, level, duration, ramp, limits, scale, log))
+        from .db import server_view
+        mix = sc_conf.get("mix") or cfg.get("performance", {}).get("mix") or []
+        view = server_view(cfg, [m.get("if_id") for m in mix])
+        if view is not cfg:                          # 거래가 모두 같은 '대상 서버'로 가면 장애 유발·관리 포트도 그 서버로
+            pc = view.get("performance", {})
+            sc_conf = (pc.get("by_type") or {}).get(str(t.get(r, "유형", "") or "").strip()) or pc.get("scenarios", {}).get(sid, {})
+            log(f"    대상 서버: {view.get('_server')}")
+        s, note = asyncio.run(run_scenario(view, sc_conf, target, level, duration, ramp, limits, scale, log))
         t.set(r, "측정 TPS", round(s["tps"], 1))
         t.set(r, "평균 응답 (ms)", round(s["avg_ms"], 1) if s["avg_ms"] is not None else None)
         t.set(r, "95% 응답 (ms)", round(s["p95_ms"], 1) if s["p95_ms"] is not None else None)

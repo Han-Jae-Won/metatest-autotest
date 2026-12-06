@@ -234,6 +234,9 @@ class App(tk.Tk):
             fm = self.db.interface_formats()
             fm.update(self.db.interface_formats(self.st.get("group")) if self.st.get("group") else {})
             cfg["_if_formats"] = fm
+            sm = self.db.interface_servers()            # 인터페이스별 '대상 서버' (비면 위에서 고른 기본 서버)
+            sm.update(self.db.interface_servers(self.st.get("group")) if self.st.get("group") else {})
+            DB.apply_if_servers(cfg, self.db, sm)
         return cfg
 
     # ================================================================== 머리·메뉴·상태 표시줄
@@ -269,6 +272,7 @@ class App(tk.Tk):
         self.grp_combo_var.set(self.st.get("group") or ALL_GROUPS)
 
     def _on_group_changed(self):
+        self._refresh_if_servers()
         self._fill_group_combo()
         self.refresh_summary()
         self._save_settings()
@@ -343,7 +347,7 @@ class App(tk.Tk):
         self.btn_console.pack(side=tk.RIGHT)
         self.sb_last = tk.Label(bar, text="", bg=COLORS["bar"], fg=COLORS["muted"], font=(self.fam, 9), anchor="e")
         self.sb_last.pack(side=tk.RIGHT, padx=10, fill=tk.X, expand=True)
-        self.st.on(["server", "ready"], lambda k, v: self._sb_server())
+        self.st.on(["server", "ready", "other_servers"], lambda k, v: self._sb_server())
         self.st.on("job", lambda k, v: self._sb_job())
         self.st.on("summary", lambda k, v: self._sb_summary())
         self.st.on("last_run", lambda k, v: self._sb_job())
@@ -352,7 +356,14 @@ class App(tk.Tk):
         srv = (self.st.get("server") or {}).get("이름", "(없음)")
         ready = self.st.get("ready")
         color = {"준비 완료": COLORS["good"], "꺼짐": COLORS["muted"]}.get(ready, COLORS["warn"])
-        self.sb_server.configure(text=f"● {srv}: {ready}   ·   그룹: {self.st.get('group') or '전체'}", fg=color)
+        extra = ""
+        ot = self.st.get("other_servers") or {}
+        if ot:
+            down = [n for n, (up, tot, _) in ot.items() if not tot or up < tot]
+            extra = f"   ·   인터페이스별 서버 {len(ot)}개" + (f" (꺼짐·미등록: {', '.join(down)})" if down else " 모두 켜짐")
+            if down:
+                color = COLORS["warn"]
+        self.sb_server.configure(text=f"● {srv}: {ready}{extra}   ·   그룹: {self.st.get('group') or '전체'}", fg=color)
 
     def _sb_job(self):
         if self.job:
@@ -820,6 +831,8 @@ class App(tk.Tk):
         ttk.Button(btn, text="⧉ 복사해서 추가", command=self.data_copy).pack(side=tk.LEFT)
         ttk.Button(btn, text="🗑 삭제", style="Danger.TButton", command=self.data_delete).pack(side=tk.LEFT, padx=6)
         tip(ttk.Button(btn, text="⇄ 다른 그룹으로", command=self.data_move), "선택한 줄을 다른 테스트 그룹으로 옮깁니다").pack(side=tk.LEFT)
+        tip(ttk.Button(btn, text="🖥 서버 지정", command=self.data_assign_server),
+            "인터페이스 목록에서 고른 인터페이스(여러 개 가능)를 보낼 서버를 정합니다. 비우면 기본 서버").pack(side=tk.LEFT, padx=(6, 0))
         self.sel_send = ttk.Button(btn, text="이 케이스 1건 보내 보기", command=self.data_try_case)
         self.sel_send.pack(side=tk.LEFT, padx=12)
         self.legend = ttk.Label(p, text="줄 색: 초록 = 성공·적합·종료, 빨강 = 실패·부적합, 주황 = 아직 안 함·처리 중", style="Hint.TLabel")
@@ -898,12 +911,17 @@ class App(tk.Tk):
                 json.loads(vals["요청 데이터"])
             except ValueError as e:
                 return f"요청 데이터가 JSON 형식이 아닙니다: {e}  예) {{\"amount\": 10000}}"
+        name = str(vals.get("대상 서버") or "").strip()
+        if sheet == DB.SHEET_IFS and name and not self.db.server(name):
+            return f"'{name}' 서버가 등록되어 있지 않습니다. 🖥 서버 화면에서 먼저 등록하거나 칸을 비우세요 (비우면 기본 서버)"
         return None
 
     def _dialog(self, sheet, rowid, values, title):
         cols = [DB.GROUP_COL] + [c for c in self.db.columns(sheet) if c != DB.GROUP_COL]
         values = dict(values)
         values.setdefault(DB.GROUP_COL, self.st.get("group") or DB.DEFAULT_GROUP)
+        from metatest.gui_common import CHOICES
+        CHOICES["대상 서버"] = [""] + [x["이름"] for x in self.db.servers()]
 
         def save(vals):
             vals[DB.GROUP_COL] = vals.get(DB.GROUP_COL) or self.st.get("group") or DB.DEFAULT_GROUP
@@ -913,6 +931,8 @@ class App(tk.Tk):
             for c in self._readonly_cols(sheet):
                 vals.pop(c, None)
             self.db.save_row(sheet, rowid, vals)
+            if sheet == DB.SHEET_IFS:
+                self._refresh_if_servers()
             self.refresh_summary()
             self._fill_group_combo()
             self.data_load()
@@ -1049,6 +1069,55 @@ class App(tk.Tk):
         self._fill_group_combo()
         self.refresh_summary()
         self.data_load()
+
+    def data_assign_server(self):
+        """인터페이스 목록에서 고른 줄들의 '대상 서버'를 한꺼번에 바꾼다."""
+        if self.v_sheet.get() != DB.SHEET_IFS:
+            if messagebox.askyesno("서버 지정", "서버 지정은 '인터페이스 목록' 표에서 합니다. 그 표로 갈까요?"):
+                self.open_table(DB.SHEET_IFS)
+            return
+        sel = self.grid_data.selected()
+        if not sel:
+            messagebox.showinfo("서버 지정", "서버를 정할 인터페이스를 먼저 누르세요 (Ctrl·Shift로 여러 줄, Ctrl+A로 전체).")
+            return
+        default = "(기본 서버 = 위에서 고른 서버)"
+        names = [default] + [x["이름"] for x in self.db.servers()]
+        win = tk.Toplevel(self)
+        win.title("인터페이스별 서버 지정")
+        win.transient(self)
+        ttk.Label(win, text=f"고른 인터페이스 {len(sel)}개를 보낼 서버").pack(anchor="w", padx=14, pady=(14, 4))
+        v = tk.StringVar(value=names[0])
+        ttk.Combobox(win, textvariable=v, values=names, state="readonly", width=40).pack(padx=14, fill=tk.X)
+        ttk.Label(win, text="기본 서버로 두면 상태 표시줄의 서버로 보냅니다. 서버는 🖥 서버 화면에서 등록합니다.",
+                  style="Hint.TLabel", wraplength=360).pack(anchor="w", padx=14, pady=6)
+
+        def ok():
+            name = "" if v.get() == default else v.get()
+            n = self.db.set_interface_server(sel, name)
+            self.log("GUI", f"인터페이스 {n}개 → 대상 서버: {name or '기본 서버'}")
+            win.destroy()
+            self._refresh_if_servers()
+            self.data_load(keep_scroll=True)
+            self._single_reload()
+        b = ttk.Frame(win)
+        b.pack(fill=tk.X, padx=14, pady=(4, 14))
+        ttk.Button(b, text="지정", style="Primary.TButton", command=ok).pack(side=tk.RIGHT)
+        ttk.Button(b, text="취소", command=win.destroy).pack(side=tk.RIGHT, padx=6)
+        win.grab_set()
+
+    def _refresh_if_servers(self):
+        """상태 표시줄용: 기본 서버 말고 인터페이스별로 쓰는 서버 목록 (포트 점검 대상)."""
+        if not self.db:
+            self._if_srv_snapshot = {}
+            return
+        g = self.st.get("group")
+        m = self.db.interface_servers(g) if g else self.db.interface_servers()
+        cur = (self.st.get("server") or {}).get("이름")
+        out = {}
+        for iid, name in m.items():
+            if name != cur:
+                out.setdefault(name, {"srv": self.db.server(name), "ifs": []})["ifs"].append(iid)
+        self._if_srv_snapshot = out
 
     def db_open_other(self):
         p = filedialog.askopenfilename(title="테스트 DB 열기 (없는 이름을 쓰면 새로 만듦)", filetypes=[("테스트 DB", "*.db")], initialdir=str(ROOT))
@@ -1368,6 +1437,7 @@ class App(tk.Tk):
     def _on_server_changed(self):
         srv = self.st.get("server") or {}
         self._srv_snapshot = dict(srv)
+        self._refresh_if_servers()
         self.srv_combo_var.set(srv.get("이름", ""))
         self.st.set("ready", "확인 중")
         self.lbl_cur_srv.configure(text=f"{srv.get('이름', '')}   ·   {srv.get('종류', '')}   ·   {srv.get('호스트', '')}   ·   설정 {srv.get('설정 파일', '')}")
@@ -1396,8 +1466,17 @@ class App(tk.Tk):
                 res[name] = (up, info)
             n_up = sum(u for u, _ in res.values())
             ready = "준비 완료" if res and n_up == len(res) else ("꺼짐" if n_up == 0 else f"일부만 켜짐 {n_up}/{len(res)}")
+            others = {}                              # 인터페이스별 '대상 서버' (거래 포트만 점검)
+            for name, o in dict(getattr(self, "_if_srv_snapshot", {}) or {}).items():
+                s2 = o.get("srv")
+                if not s2:
+                    others[name] = (0, 0, o["ifs"])
+                    continue
+                ps = [s2.get(c) for c in ("FEP 포트", "HTTP 포트") if s2.get(c) not in (None, "")]
+                others[name] = (sum(port_open(str(s2.get("호스트") or "127.0.0.1"), p) for p in ps), len(ps), o["ifs"])
             if srv.get("이름") == (self._srv_snapshot or {}).get("이름"):
-                self.ui(lambda r=res, rd=ready: (self.st.set("ports", r), self.st.set("ready", rd)))
+                self.ui(lambda r=res, rd=ready, ot=others: (self.st.set("ports", r), self.st.set("other_servers", ot),
+                                                            self.st.set("ready", rd)))
             time.sleep(3)
 
     def _show_ports(self):
@@ -1615,6 +1694,8 @@ class App(tk.Tk):
         sample = prefill if prefill is not None else self._case_sample(if_id)
         name = next((r.get("인터페이스명") for r in self.db.rows(DB.SHEET_IFS)[1] if r.get("인터페이스 ID") == if_id), "") or ""
         where = conf.get("url") if proto == "http" else f"{conf.get('host')}:{conf.get('port')}"
+        if conf.get("_server"):
+            where += f" (대상 서버: {conf['_server']})"
         common = self._common_fields(pf)
         st_req, st_res = LY.structure(layout, common), LY.structure(res_layout, common)
         size = f"{LY.total_length(layout)}바이트" + ("" if LY.is_fixed_size(layout) else "+반복") if layout else ""

@@ -24,8 +24,10 @@ def load_config(path):
 def interface_conf(cfg, if_id):
     """인터페이스 ID로 설정을 찾는다. 정확한 ID → 와일드카드(예: IF-EAI-*) → default 순서.
     url 안의 {IF_ID}는 인터페이스 ID로 바뀐다."""
+    import copy
     import fnmatch
-    ifs = cfg["interfaces"]
+    srv = (cfg.get("_if_servers") or {}).get(if_id)        # 인터페이스 목록의 '대상 서버' (비면 기본 서버)
+    ifs = (cfg.get("_raw") or cfg)["interfaces"] if srv else cfg["interfaces"]
     conf = ifs.get(if_id)
     if conf is None:
         conf = next((v for k, v in ifs.items() if any(ch in k for ch in "*?[") and fnmatch.fnmatch(if_id, k)), None)
@@ -33,7 +35,11 @@ def interface_conf(cfg, if_id):
     if conf is None:
         raise KeyError(f"설정에 인터페이스 '{if_id}'(또는 default)가 없습니다")
     merged = dict(cfg["defaults"])
-    merged.update(conf)
+    merged.update(copy.deepcopy(conf))
+    if srv:
+        from .db import remap
+        remap(merged, srv)
+        merged["_server"] = srv.get("이름")
     if "url" in merged:
         merged["url"] = merged["url"].replace("{IF_ID}", if_id)
     # 인터페이스 목록의 '요청 형식'·'응답 형식'(JSON/XML/전문)이 있으면 설정 파일 값보다 우선
@@ -60,4 +66,18 @@ def apply_formats(cfg, book):
             out[iid] = (t.get(r, "요청 형식", None) if t.has("요청 형식") else None,
                         t.get(r, "응답 형식", None) if t.has("응답 형식") else None)
     cfg["_if_formats"] = out
+    # 인터페이스 목록의 '대상 서버' (테스트 DB에 등록된 서버 이름)
+    db = getattr(book, "db", None)
+    if db is not None and t.has("대상 서버"):
+        m = {str(t.get(r, "인터페이스 ID") or "").strip(): str(t.get(r, "대상 서버", "") or "").strip() for r in t.rows()}
+        from .db import apply_if_servers
+        missing = apply_if_servers(cfg, db, {k: v for k, v in m.items() if k and v})
+        for name in missing:
+            print(f"[경고] 대상 서버 '{name}'가 등록되어 있지 않아 기본 서버로 보냅니다")
+        by = {}
+        for iid, srv in cfg["_if_servers"].items():
+            by.setdefault(srv.get("이름"), []).append(iid)
+        for name, ids in by.items():
+            ids.sort()
+            print(f"대상 서버 '{name}': 인터페이스 {len(ids)}개 ({', '.join(ids[:5])}{' 외' if len(ids) > 5 else ''})")
     return len(out)

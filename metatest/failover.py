@@ -157,8 +157,14 @@ def run(cfg, book, only=None, log=print):
         if not sc:
             log(f"  {sid}: 설정 파일에 장애 유발 방법이 없어 건너뜀 (failover.scenarios의 ID 또는 failover.by_type의 장애 유형으로 추가)")
             continue
-        log(f"  {sid}: 부하 {load_tps:.0f}TPS에서 장애 유발")
-        res = asyncio.run(run_scenario(cfg, sc, load_tps, log))
+        from .db import server_view
+        mix = sc.get("mix") or cfg.get("performance", {}).get("mix") or []
+        view = server_view(cfg, [m.get("if_id") for m in mix])
+        if view is not cfg:                          # 거래가 모두 같은 '대상 서버'로 가면 장애 유발·원장 조회도 그 서버로
+            vf = view.get("failover", {})
+            sc = (vf.get("by_type") or {}).get(str(t.get(r, "장애 유형", "") or "").strip()) or vf.get("scenarios", {}).get(sid) or sc
+        log(f"  {sid}: 부하 {load_tps:.0f}TPS에서 장애 유발" + (f" (대상 서버: {view.get('_server')})" if view is not cfg else ""))
+        res = asyncio.run(run_scenario(view, sc, load_tps, log))
         for col, k in (("장애 시점 거래 수", "G"), ("상태 확정 건수", "H"), ("상태 불명 건수", "I"),
                        ("중복 처리 건수", "J"), ("유실 건수", "K"), ("절체·복구 시간 (초)", "L")):
             t.set(r, col, res[k])
