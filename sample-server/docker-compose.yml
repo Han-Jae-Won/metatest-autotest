@@ -1,29 +1,40 @@
-# docker compose up -d --build
+# 샘플 서버 도커 실행
+#   1) 이미지용 jar 준비: mvn package -DskipTests  (또는 미리 빌드한 sample-fep-server.jar 를 target/ 에 복사)
+#   2) docker compose up -d --build        중지: docker compose down     로그: docker compose logs -f fep
+#
 #  - institution : 가상 대외기관 (9200, 관리 9201)
 #  - fep         : FEP 9100 / 관리 9101 / EAI·조회 9102
-#  - 원장 SQLite 파일은 ./data 에 생겨 테스트 툴이 그대로 대사에 쓴다
-#  - PostgreSQL 로 바꾸려면 아래 postgres 주석을 풀고 fep 의 SPRING_PROFILES_ACTIVE 를 postgres 로
+#  - 원장 SQLite 는 도커 볼륨(fep-data)에 둔다. Windows 폴더에 SQLite 를 두면 컨테이너와 파일 잠금이 맞지 않아서다.
+#    테스트 툴은 HTTP(/ledger/status)로 원장을 조회하므로 파일 경로가 필요 없다 (config.sample-server.yaml).
+#  - 로그는 ./logs 폴더에 그대로 남는다.
 services:
   institution:
     build: .
     command: ["--spring.profiles.active=institution"]
     environment:
       APP_ADMIN_BIND: 0.0.0.0
+      HC_PORT: "9200"
     ports: ["9200:9200", "9201:9201"]
-    volumes: ["./data:/app/data", "./logs:/app/logs"]
+    volumes: ["fep-data:/app/data", "./logs:/app/logs"]
 
   fep:
     build: .
-    depends_on: [institution]
+    depends_on:
+      institution: {condition: service_healthy}
     environment:
       APP_ADMIN_BIND: 0.0.0.0
       APP_INSTITUTION_HOST: institution
+      HC_PORT: "9100"
+      # PostgreSQL 로 바꾸려면 아래 두 줄과 postgres 서비스 주석을 푼다
       # SPRING_PROFILES_ACTIVE: postgres
       # DB_URL: jdbc:postgresql://postgres:5432/fep
     ports: ["9100:9100", "9101:9101", "9102:9102"]
-    volumes: ["./data:/app/data", "./logs:/app/logs"]
+    volumes: ["fep-data:/app/data", "./logs:/app/logs"]
 
   # postgres:
   #   image: postgres:16
   #   environment: {POSTGRES_DB: fep, POSTGRES_USER: fep, POSTGRES_PASSWORD: fep}
   #   ports: ["5432:5432"]
+
+volumes:
+  fep-data:

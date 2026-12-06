@@ -1,0 +1,14 @@
+# 소스부터 컨테이너 안에서 빌드 (컨테이너에서 Maven Central 에 접속할 수 있어야 함)
+#   docker build -f Dockerfile.build -t sample-fep-server .
+FROM maven:3.9-eclipse-temurin-21 AS build
+WORKDIR /src
+COPY pom.xml .
+RUN mvn -q -B dependency:go-offline
+COPY src ./src
+RUN mvn -q -B package -DskipTests
+
+FROM eclipse-temurin:21-jre
+WORKDIR /app
+COPY --from=build /src/target/sample-fep-server.jar app.jar
+ENV TZ=Asia/Seoul
+ENTRYPOINT ["java", "-jar", "/app/app.jar"]

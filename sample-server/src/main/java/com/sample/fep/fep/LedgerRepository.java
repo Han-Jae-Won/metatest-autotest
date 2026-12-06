@@ -71,6 +71,18 @@ public class LedgerRepository {
         return jdbc.query("SELECT * FROM ledger WHERE txn_id = ? ORDER BY seq", MAPPER, txnId);
     }
 
+    /** 거래번호 목록의 원장 상태 (행마다 하나). 500건씩 나눠 조회 */
+    public List<List<String>> statuses(List<String> txnIds) {
+        java.util.List<List<String>> out = new java.util.ArrayList<>();
+        for (int i = 0; i < txnIds.size(); i += 500) {
+            List<String> chunk = txnIds.subList(i, Math.min(i + 500, txnIds.size()));
+            String in = String.join(",", java.util.Collections.nCopies(chunk.size(), "?"));
+            out.addAll(jdbc.query("SELECT txn_id, status FROM ledger WHERE txn_id IN (" + in + ")",
+                    (rs, n) -> List.of(rs.getString(1), rs.getString(2)), chunk.toArray()));
+        }
+        return out;
+    }
+
     /** 현재 상태가 from 중 하나일 때만 바꾼다. 늦게 끝난 스레드가 확정된 결과를 덮어쓰지 않게 하려는 조건. */
     public int transition(String txnId, String to, String code, String... from) {
         String in = String.join(",", java.util.Collections.nCopies(from.length, "?"));

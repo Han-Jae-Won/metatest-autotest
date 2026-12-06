@@ -19,7 +19,8 @@ import com.sample.fep.fep.TransactionService;
 
 /**
  * EAI 수신부: POST /if/{인터페이스ID} 에 JSON 필드를 받아 대내 업무시스템으로 중계한다.
- * 조회용: GET /ledger/{txnId} (원장 행), GET /ledger (상태별 건수)
+ * 조회용: GET /ledger/{txnId} (원장 행), GET /ledger (상태별 건수),
+ *         POST /ledger/status {"txn_ids": [...]} → [[txn_id, status], ...] (테스트 툴 대사용, 같은 거래가 여러 행이면 여러 개)
  */
 @RestController
 @Profile("!institution")
@@ -58,6 +59,11 @@ public class EaiController {
     @GetMapping("/ledger/{txnId}")
     public List<LedgerRepository.Row> ledger(@PathVariable String txnId) {
         return ledger.findAll(txnId);
+    }
+
+    @PostMapping("/ledger/status")
+    public List<List<String>> status(@RequestBody Map<String, List<String>> body) {
+        return ledger.statuses(body.getOrDefault("txn_ids", List.of()));
     }
 
     @GetMapping("/ledger")

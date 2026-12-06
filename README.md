@@ -37,6 +37,28 @@ python -m metatest all -c config.yaml -x 테스트.xlsx --scale 0.005   # 창 2:
 `--scale 0.005`는 성능 시나리오의 지속 시간(30분, 1시간 등)을 0.5%로 줄여 시험 삼아 돌리는 옵션입니다.
 실제 측정 때는 빼고 실행하세요.
 
+## 테스트 통제 GUI
+
+명령줄 대신 창 하나에서 서버 기동부터 결과 확인까지 합니다.
+
+```
+python metatest_gui.py        (Windows: gui.bat 더블클릭)
+```
+
+| 탭 | 하는 일 |
+| --- | --- |
+| 서버 | 대상 선택(샘플 서버 로컬 jar / 샘플 서버 도커 / 파이썬 모의 서버), 시작·중지, 포트 5개 상태 표시(3초마다), jar 빌드, 도커 로그 |
+| 장애·결함 주입 | FEP(9101)·가상 기관(9201) 관리 명령 버튼: DOWN/UP/BLACKHOLE/DELAY/DROPREPLY/BUGDUP/RACEDUP/NORMAL |
+| 테스트 실행 | 케이스 생성·기능·성능·장애복구·전체, `--scale`·`--only`·`--pending` 옵션, 동일 거래 동시 발사, JMeter/k6 스크립트 생성, 실행 중지 |
+| 단건 전송 | 필드를 채워 전문 1건 송신(TCP/HTTP 자동), 결과 필드 표시, "이 거래 재전송·취소", 원장 조회, 전문 로그 보기 |
+| 결과·로그·원장 | 실행 보고서 목록·내용, 거래번호로 전문 로그 검색(IN → INST-REQ → INST-RES → OUT), 원장 조회·현황, 기관 대사, 엑셀·폴더 열기 |
+
+창 아래 '실행 출력'에 서버와 툴의 출력이 모두 모입니다. 대상 서버를 바꾸면 설정 파일도 맞게 바뀝니다
+(샘플 서버 = `config.sample-server.yaml`, 모의 서버 = `config.yaml` 또는 `config.example.yaml`). 선택값은 `gui_settings.json`에 저장됩니다.
+파이썬에 tkinter가 있어야 합니다 (Windows 공식 설치본은 기본 포함). 실행 중에는 테스트 엑셀을 Excel에서 닫아 두세요.
+
+![단건 전송 화면](docs/gui_단건전송.png)
+
 ## 샘플 FEP·EAI 서버 (Spring Boot)
 
 모의 서버보다 실제에 가까운 대상이 필요하면 `sample-server/`의 Java 서버를 씁니다.

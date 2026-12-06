@@ -64,7 +64,11 @@ public class AdminServer {
                 } catch (RuntimeException e) {
                     res = "ERR " + e.getMessage();
                 }
-                log.warn("[{}] 관리 명령 {} -> {}", name, String.join(" ", cmd), res);
+                if ("STATUS".equals(cmd[0])) {
+                    log.debug("[{}] 관리 명령 STATUS -> {}", name, res);   // GUI 상태 확인이 자주 부르므로 기본 로그에서 뺀다
+                } else {
+                    log.warn("[{}] 관리 명령 {} -> {}", name, String.join(" ", cmd), res);
+                }
                 OutputStream o = s.getOutputStream();
                 o.write((res + "\n").getBytes(StandardCharsets.UTF_8));
                 o.flush();

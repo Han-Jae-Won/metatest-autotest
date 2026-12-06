@@ -39,9 +39,26 @@ run-fep.bat                      # 창 2: FEP + EAI
 ```
 python -m metatest all -c config.sample-server.yaml -x samples\예시_테스트.xlsx --scale 0.005
 ```
-`config.sample-server.yaml`의 원장 경로는 `sample-server/data/fep-ledger.db`입니다. 서버를 다른 폴더에서 띄웠다면 그 경로로 바꿉니다.
+원장 대사는 HTTP 조회 API(`http://127.0.0.1:9102/ledger/status`)로 하므로 DB 파일 경로를 맞출 필요가 없습니다.
 
-도커: `docker compose up -d --build` (원장·로그는 `./data`, `./logs`에 생김. 이 저장소의 검증 환경에서는 도커를 돌리지 못해 미검증)
+### 도커로 실행
+
+```
+cd sample-server
+mvn package -DskipTests              # 또는 미리 빌드한 jar 를 target/ 에 복사 (이미지는 이 jar 로 만든다)
+docker compose up -d --build         # institution(9200/9201) → healthy 확인 후 fep(9100/9101/9102)
+docker compose ps                    # 둘 다 (healthy) 면 준비 완료
+docker compose logs -f fep           # 콘솔 로그. 파일 로그는 ./logs 에도 남는다
+docker compose down                  # 중지 (원장은 볼륨에 남음. 초기화하려면 down -v)
+```
+
+- 원장 SQLite 는 도커 볼륨 `fep-data`에 둡니다. Windows 폴더에 두면 컨테이너와 파일 잠금이 맞지 않아 깨질 수 있어서입니다.
+  툴은 HTTP 조회 API(`POST /ledger/status`)로 원장을 읽으므로 로컬 실행과 설정이 같습니다.
+- 기관 대사: `docker compose cp fep:/app/data/. 원장복사` 후 `python tools/recon.py 원장복사` (GUI의 '기관 대사' 버튼이 이 순서로 함)
+- 컨테이너 안에서 소스부터 빌드하려면 `docker build -f Dockerfile.build -t sample-fep-server .` (컨테이너가 Maven Central 에 접속 가능해야 함)
+- 검증: Linux Docker 29 에서 `docker compose up` 후 툴 전체 실행, 결과가 로컬 jar 실행과 같았음. Windows Docker Desktop 은 미검증
+
+GUI: 툴 폴더의 `metatest_gui.py`(또는 `gui.bat`)에서 서버 시작·중지, 장애 주입, 테스트 실행을 버튼으로 할 수 있습니다.
 
 ## 거래 처리 규칙
 
@@ -150,4 +167,4 @@ src/main/resources/
 - 성능: 20 / 100 / 200 / 400 TPS 모두 오류 0%, 95% 응답 8ms 이하. 기관 1.5초 지연 시 36 TPS(동시 연결 50개 한계)
 - 장애: DR-01(FEP 단절), DR-03(응답 직전 종료), DR-11(4초 지연), DR-02(기관 무응답) 대사 일치.
   DR-05(기관 단절)은 8~15건 상태 불명 → 재조회 배치가 15초 뒤 확정 (연습 시나리오 2)
-- 도커 구성과 PostgreSQL·MySQL 프로파일은 실행 확인 안 함
+- 도커: 2026-12-06 Linux에서 같은 결과 확인. PostgreSQL·MySQL 프로파일은 실행 확인 안 함

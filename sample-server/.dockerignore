@@ -1,0 +1,4 @@
+data/
+logs/
+target/*
+!target/sample-fep-server.jar

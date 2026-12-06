@@ -1,7 +1,7 @@
 # 샘플 FEP·EAI 서버(sample-server/, Spring Boot)를 상대로 돌리는 설정
 # 서버 기동: sample-server/README.md 참고 (가상 대외기관 9200 + FEP 9100/관리 9101 + EAI 9102)
 # 파이썬 모의 서버 설정(config.example.yaml)과 포트·명령이 같고, 다른 점은 아래 세 가지다.
-#   1) 원장 DB 경로: sample-server/data/fep-ledger.db (서버를 sample-server 폴더에서 띄운 경우)
+#   1) 원장 대사: 샘플 서버 HTTP 조회 API(/ledger/status)로 읽는다 (DB 파일 경로 불필요)
 #   2) 기관 쪽 장애 시나리오 추가: 가상 대외기관 관리 포트 9201 (DR-02, DR-05)
 #   3) 기관 무응답 시 FEP는 5초 뒤 응답코드 68을 준다. 툴 timeout_sec(3초)이 더 짧아 툴은 TIMEOUT으로 본다
 
@@ -87,8 +87,12 @@ failover:
   recovery_wait_sec: 60
   # load_tps: 50            # 지정하지 않으면 시트의 '부하 조건'(목표 TPS의 50%)
   db:                       # 거래 원장 대사 (모의 서버는 SQLite)
-    driver: sqlite3         # 실제 환경 예: oracledb / pymysql / psycopg2
-    connect: {database: sample-server/data/fep-ledger.db}
+    # 샘플 서버의 HTTP 조회 API로 원장을 읽는다 (로컬 jar·도커 모두 같은 설정)
+    driver: metatest.httpdb
+    connect: {url: "http://127.0.0.1:9102/ledger/status"}
+    # SQLite 파일을 직접 읽으려면 (로컬 jar 실행 때만):
+    # driver: sqlite3
+    # connect: {database: sample-server/data/fep-ledger.db}
     query: "SELECT txn_id, status FROM ledger WHERE txn_id IN ({ids})"
     final_statuses: [APPROVED, REJECTED, CANCELLED]   # PENDING·UNKNOWN 은 '상태 불명'
   scenarios:

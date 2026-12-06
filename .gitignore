@@ -8,3 +8,5 @@ run/
 sample-server/target/
 sample-server/data/
 sample-server/logs/
+gui_settings.json
+loadtest/
