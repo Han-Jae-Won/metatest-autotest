@@ -1,3 +1,4 @@
 openpyxl>=3.1
 PyYAML>=6.0
 # pywin32>=306   # Windows에서 DRM 엑셀을 --excel-com으로 처리할 때만
+# anthropic>=0.70  # GUI 도움말 챗봇을 Claude로 답하게 할 때만 (없으면 도움말 검색으로 답함)

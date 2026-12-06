@@ -27,15 +27,27 @@ protocol_fields:
 
 # 전문 레이아웃: 메타시스템의 전문 레이아웃 정의를 옮겨 적는다. type N=숫자, AN=문자
 layouts:
+  # label·desc·values 는 GUI 단건 전송 화면에 쓰는 설명 (툴 동작에는 영향 없음). response: true 는 응답 전용 항목
   fep_std:
-    - {name: msg_type,  length: 4,  type: N}
-    - {name: txn_id,    length: 20, type: AN}
-    - {name: if_id,     length: 12, type: AN}
-    - {name: amount,    length: 12, type: N}
-    - {name: card_no,   length: 16, type: AN}
-    - {name: test_flag, length: 2,  type: AN}
-    - {name: resp_code, length: 2,  type: AN}
-    - {name: resp_msg,  length: 20, type: AN}
+    - {name: msg_type,  length: 4,  type: N,  label: 거래구분, values: ["0200", "0201", "0420"], desc: "0200 승인 / 0201 재전송 / 0420 취소"}
+    - {name: txn_id,    length: 20, type: AN, label: 거래고유번호, desc: "{AUTO} = 자동 채번"}
+    - {name: if_id,     length: 12, type: AN, label: 인터페이스ID}
+    - {name: amount,    length: 12, type: N,  label: 금액, example: "10000", desc: 원 단위 숫자}
+    - {name: card_no,   length: 16, type: AN, label: 카드번호, example: "9410123456789012"}
+    - {name: test_flag, length: 2,  type: AN, label: 테스트플래그, values: ["", "E1", "TO", "TA", "DL"], desc: "샘플·모의 서버 전용: E1 거절, TO 무응답, TA 무처리, DL 지연"}
+    - {name: resp_code, length: 2,  type: AN, label: 응답코드, response: true}
+    - {name: resp_msg,  length: 20, type: AN, label: 응답메시지, response: true}
+  # EAI(HTTP JSON) 예시 레이아웃: 인터페이스마다 항목이 다를 수 있음을 보여 주는 가정값
+  eai_json:
+    - {name: msg_type,  length: 4,  type: N,  label: 거래구분, values: ["0200", "0201", "0420"]}
+    - {name: txn_id,    length: 20, type: AN, label: 거래고유번호, desc: "{AUTO} = 자동 채번"}
+    - {name: if_id,     length: 12, type: AN, label: 인터페이스ID}
+    - {name: member_no, length: 10, type: N,  label: 회원번호, example: "1000012345"}
+    - {name: cust_name, length: 20, type: AN, label: 고객명, example: "홍길동", desc: "한글 1자 = 2바이트"}
+    - {name: amount,    length: 12, type: N,  label: 금액, example: "5000"}
+    - {name: test_flag, length: 2,  type: AN, label: 테스트플래그, values: ["", "E1", "TO", "TA", "DL"]}
+    - {name: resp_code, length: 2,  type: AN, label: 응답코드, response: true}
+    - {name: resp_msg,  length: 40, type: AN, label: 응답메시지, response: true}
 
 # 인터페이스별 접속 정보. 시트의 '인터페이스 ID'로 찾고, 없으면 default를 쓴다.
 interfaces:
@@ -49,6 +61,7 @@ interfaces:
   "IF-EAI-*":               # 와일드카드: EAI 인터페이스는 모두 HTTP. {IF_ID}는 인터페이스 ID로 바뀐다
     protocol: http
     url: http://127.0.0.1:9102/if/{IF_ID}
+    request_layout: eai_json   # GUI 단건 전송 입력 항목 (HTTP는 JSON으로 보내므로 길이는 참고용)
   # IF-FEP-001:
   #   protocol: tcp
   #   host: 10.10.1.21
