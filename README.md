@@ -136,7 +136,10 @@ python metatest_gui.py        (Windows: gui.bat 더블클릭)
 모의 서버보다 실제에 가까운 대상이 필요하면 `sample-server/`의 Java 서버를 씁니다.
 FEP(9100)가 가상 대외기관(9200)으로 실제 중계하고, 원장 DB·중복 체크·타임아웃 후 재조회·망취소·전문 로그를 갖췄습니다.
 포트와 관리 명령이 모의 서버와 같아 툴은 `-c config.sample-server.yaml`만 바꿔 돌립니다.
-도커로 띄우기: `docker_start.bat` 더블클릭, 끄기: `docker_stop.bat`. 자세한 내용은 [sample-server/README.md](sample-server/README.md).
+도커로 띄우기: `docker_start.bat` 더블클릭, 끄기: `docker_stop.bat`.
+소스를 새로 받은 뒤(git pull·zip) 빌드까지 한 번에: `docker_build_start.bat` (Maven 빌드 → 도커 이미지 캐시 없이 다시 만들기 → 기동 → 버전 표시),
+도커 없이 이 PC에서: `local_build_start.bat` (떠 있는 예전 서버 끄기 → Maven 빌드 → 가상 기관·FEP를 새 창으로 기동 → 버전 표시).
+둘 다 JDK 21을 스스로 찾습니다 (시스템 JAVA_HOME이 JDK 8이어도 `tools/jdk21.bat`이 JDK 21 폴더를 찾아 씀). Maven(mvn)이 PATH에 있어야 합니다. 자세한 내용은 [sample-server/README.md](sample-server/README.md).
 
 ## 자동 생성: 케이스·성능 시나리오·장애복구 시나리오
 

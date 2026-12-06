@@ -412,6 +412,8 @@ PUT /api/settlements(006), GET /api/transactions(007), POST /api/merchants/batch
   공유 폴더의 새 sample-fep-server.jar를 받아 툴 폴더 옆(또는 다운로드 폴더)에 두고, 🖥 서버 화면에서 [🔄 새 버전으로 다시 켜기]를 누르세요.
   새 jar를 sample-server\target 에 복사하고, 떠 있는 예전 서버를 끈 뒤 다시 켭니다 (도커는 이미지를 다시 만듦).
 - '■ HTTP 오류 응답 404/405': 연결은 정상이고 서버가 HTTP 오류로 답한 것입니다. 404 = 주소(엔드포인트) 확인, 405 = 방식(HTTP 메서드) 확인.
+- 소스를 새로 받았는데 서버가 예전 그대로: 툴 폴더의 docker_build_start.bat(도커) 또는 local_build_start.bat(내 PC)를 더블클릭하면
+  소스를 빌드해서 새 서버로 다시 켜고, 마지막에 서버 버전을 보여 줍니다 (JDK 21·Maven 필요, JDK 21은 자동으로 찾음).
 """),
 ]
 
