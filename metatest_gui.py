@@ -1326,7 +1326,7 @@ class App(tk.Tk):
 
         bottom = ttk.Frame(p)
         bottom.pack(fill=tk.X, side=tk.BOTTOM, pady=(8, 0))
-        load = ttk.LabelFrame(bottom, text="데이터 탑재 – 준비된 테스트 데이터를 그룹으로 넣습니다", style="Card.TLabelframe")
+        load = ttk.LabelFrame(bottom, text="데이터 탑재 – 위 표에서 고른 그룹에 넣습니다 (안 고르면 새 그룹을 만들어 넣음)", style="Card.TLabelframe")
         load.pack(fill=tk.X)
         for key, info in DS.DATASETS.items():
             r = ttk.Frame(load)
@@ -1335,7 +1335,7 @@ class App(tk.Tk):
                        command=lambda k=key: self.grp_load_dataset(k)).pack(side=tk.LEFT, anchor="n")
             t = ttk.Frame(r)
             t.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=8)
-            ttk.Label(t, text=f"{info['제목']}  →  그룹 '{info['그룹']}'", font=(self.fam, 11, "bold")).pack(anchor="w")
+            ttk.Label(t, text=f"{info['제목']}  (새 그룹으로 넣을 때 기본 이름: '{info['그룹']}')", font=(self.fam, 11, "bold")).pack(anchor="w")
             ttk.Label(t, text=info["설명"], style="Hint.TLabel", wraplength=900, justify=tk.LEFT).pack(anchor="w")
         danger = ttk.LabelFrame(bottom, text="데이터 전체 삭제 – 지우기 전에 DB를 자동 백업합니다", style="Card.TLabelframe")
         danger.pack(fill=tk.X, pady=(6, 0))
@@ -1426,25 +1426,78 @@ class App(tk.Tk):
             self._after_data_change()
 
     def grp_load_dataset(self, key):
+        """준비된 데이터를 테스트 그룹 화면 표에서 고른 그룹에 넣는다. 안 골랐으면 새 그룹. 데이터가 있으면 바꾸기/합치기를 고름."""
         info = DS.DATASETS[key]
-        g = info["그룹"]
-        exists = g in self.db.group_names() and any(self.db.summary(g).values())
-        msg = f"'{info['제목']}'을(를) '{g}' 그룹으로 탑재할까요?"
-        if exists:
-            msg += f"\n\n'{g}' 그룹이 이미 있습니다. 그 그룹 내용은 백업 후 새 데이터로 바뀝니다 (다른 그룹은 그대로)."
-        if not messagebox.askyesno("데이터 탑재", msg):
-            return
-        b = self.db.backup()
-        try:
-            DS.load_dataset(self.db, key, log=lambda m: self.log("탑재", m))
-        except Exception as e:
-            messagebox.showerror("데이터 탑재", f"탑재하지 못했습니다: {e}")
-            return
-        self.log("GUI", f"데이터 탑재 완료 → 그룹 '{g}' (백업 {b})")
-        self.st.set("group", g)
-        s = self.db.summary(g)
-        messagebox.showinfo("데이터 탑재", f"'{g}' 그룹에 넣었습니다.\n인터페이스 {s['인터페이스']}개, 케이스 {s['케이스']}건, "
-                                       f"성능 {s['성능']}개, 장애·복구 {s['장애복구']}개\n\n이제 이 그룹으로 작업합니다.")
+        sel = self.grid_grp.selected()
+        picked = self._grp_rows[sel[0]]["이름"] if sel else self.st.get("group")   # 표에서 고른 그룹, 없으면 지금 작업 중인 그룹
+        win = tk.Toplevel(self)
+        win.title("데이터 탑재")
+        win.transient(self)
+        ttk.Label(win, text=f"'{info['제목']}' 탑재", font=(self.fam, 12, "bold")).pack(anchor="w", padx=14, pady=(14, 6))
+        v_where = tk.StringVar(value="picked" if picked else "new")
+        v_name = tk.StringVar(value=info["그룹"] if info["그룹"] not in self.db.group_names() else f"{info['그룹']} 2")
+        v_mode = tk.StringVar(value="replace")
+        box = ttk.Frame(win)
+        box.pack(fill=tk.X, padx=14)
+        rb1 = ttk.Radiobutton(box, text=f"고른 그룹 '{picked}'에 넣기" + ("" if sel else " (지금 작업 중인 그룹)") if picked else "고른 그룹 없음 (위 표에서 그룹을 먼저 누르면 그 그룹에 넣음)",
+                              variable=v_where, value="picked", state="normal" if picked else "disabled")
+        rb1.grid(row=0, column=0, columnspan=2, sticky="w")
+        ttk.Radiobutton(box, text="새 그룹 만들어 넣기:", variable=v_where, value="new").grid(row=1, column=0, sticky="w")
+        ttk.Entry(box, textvariable=v_name, width=30).grid(row=1, column=1, sticky="w", padx=6, pady=2)
+        mode_box = ttk.LabelFrame(win, text="그 그룹에 이미 데이터가 있으면", padding=6)
+        mode_box.pack(fill=tk.X, padx=14, pady=8)
+        ttk.Radiobutton(mode_box, text="바꾸기 – 그 그룹의 기존 데이터를 지우고 새 데이터로 (DB는 먼저 백업)",
+                        variable=v_mode, value="replace").pack(anchor="w")
+        ttk.Radiobutton(mode_box, text="합치기 – 기존 데이터는 두고, 같은 ID는 새 값으로 고치고 없는 ID는 추가",
+                        variable=v_mode, value="merge").pack(anchor="w")
+        info_lbl = ttk.Label(win, text="", style="Hint.TLabel", wraplength=520)
+        info_lbl.pack(anchor="w", padx=14)
+
+        def target():
+            return picked if v_where.get() == "picked" else v_name.get().strip()
+
+        def refresh(*_):
+            g = target()
+            if g and g in self.db.group_names():
+                sm = self.db.summary(g)
+                info_lbl.configure(text=f"'{g}' 그룹 지금 내용: 인터페이스 {sm['인터페이스']}개, 케이스 {sm['케이스']}건, "
+                                        f"성능 {sm['성능']}개, 장애·복구 {sm['장애복구']}개")
+            else:
+                info_lbl.configure(text=f"'{g}' 그룹을 새로 만듭니다." if g else "새 그룹 이름을 적으세요.")
+        v_where.trace_add("write", refresh)
+        v_name.trace_add("write", refresh)
+        refresh()
+
+        def ok():
+            g = target()
+            if not g:
+                messagebox.showwarning("데이터 탑재", "넣을 그룹 이름을 적으세요.", parent=win)
+                return
+            replace = v_mode.get() == "replace"
+            has = g in self.db.group_names() and any(self.db.summary(g).values())
+            if has and replace and not messagebox.askyesno(
+                    "데이터 탑재", f"'{g}' 그룹의 기존 데이터를 지우고 '{info['제목']}'으로 바꿉니다.\n(지우기 전에 DB를 백업합니다) 계속할까요?",
+                    icon="warning", parent=win):
+                return
+            win.destroy()
+            b = self.db.backup()
+            try:
+                DS.load_dataset(self.db, key, group=g, replace=replace, log=lambda m: self.log("탑재", m))
+            except Exception as e:
+                messagebox.showerror("데이터 탑재", f"탑재하지 못했습니다: {e}")
+                return
+            self.log("GUI", f"데이터 탑재 완료 → 그룹 '{g}' ({'바꾸기' if replace else '합치기'}, 백업 {b})")
+            self.st.set("group", g)
+            self.groups_load()
+            sm = self.db.summary(g)
+            messagebox.showinfo("데이터 탑재", f"'{g}' 그룹에 넣었습니다 ({'바꾸기' if replace else '합치기'}).\n"
+                                           f"인터페이스 {sm['인터페이스']}개, 케이스 {sm['케이스']}건, "
+                                           f"성능 {sm['성능']}개, 장애·복구 {sm['장애복구']}개\n\n이제 이 그룹으로 작업합니다.")
+        b = ttk.Frame(win)
+        b.pack(fill=tk.X, padx=14, pady=(6, 14))
+        ttk.Button(b, text="⬇ 탑재", style="Good.TButton", command=ok).pack(side=tk.RIGHT)
+        ttk.Button(b, text="취소", command=win.destroy).pack(side=tk.RIGHT, padx=6)
+        win.grab_set()
 
     def grp_clear(self, all_):
         g = self.st.get("group")

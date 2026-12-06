@@ -169,16 +169,18 @@ DATASETS = {
 
 
 def load_dataset(db, key, group=None, replace=True, log=print):
+    """준비된 데이터를 group(없으면 데이터의 기본 그룹 이름)에 넣는다. replace=False 면 같은 ID만 고치고 나머지는 추가(합치기)."""
     info = DATASETS[key]
+    new_group = (group or info["그룹"]) not in db.group_names()
     group = group or info["그룹"]
     if key == "sample":
         data, settings = sample_server_data()
-        done = db.load_rows(group, data, settings, desc=info["설명"], replace=replace)
+        done = db.load_rows(group, data, settings, desc=info["설명"] if new_group else None, replace=replace)
     else:
         if not os.path.exists(CARD_XLSX):
             raise FileNotFoundError(f"카드사 데이터 파일이 없습니다: {CARD_XLSX}")
         done = db.import_excel(CARD_XLSX, replace=replace, log=log, group=group)
-        db.create_group(group, info["설명"])
+        db.create_group(group, info["설명"] if new_group else None)
     db.fill_formats(group)                       # 형식이 빈 인터페이스: FEP = 전문, EAI = JSON
     if key == "card":                            # 가정 데이터: EAI(HTTP)는 샘플 서버 기본 주소 /if/{ID}, POST 로 채움
         n = db.fill_endpoints(group, "/if/{IF_ID}", "POST", only_kind="EAI")

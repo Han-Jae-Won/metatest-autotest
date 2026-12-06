@@ -547,14 +547,21 @@ class TestDB:
         return done
 
     def load_rows(self, group, data, settings=None, desc=None, replace=True):
-        """{표: [행 dict]} 를 한 그룹으로 넣는다 (데이터 탑재용)."""
+        """{표: [행 dict]} 를 한 그룹으로 넣는다 (데이터 탑재용).
+        replace=True: 그 그룹의 기존 행을 지우고 넣음 / False: 합치기 (같은 ID는 새 값으로 고치고, 없는 ID는 추가)"""
         self.create_group(group, desc, commit=False)
         done = {}
         for sheet, rows in data.items():
+            key = SHEETS[sheet][0]
             if replace:
                 self.con.execute(f"DELETE FROM {q(sheet)} WHERE {q(GROUP_COL)}=?", (group,))
             for r in rows:
-                self.save_row(sheet, None, {**r, GROUP_COL: group}, commit=False)
+                old = None if replace else self.con.execute(
+                    f"SELECT _row FROM {q(sheet)} WHERE {q(key)}=? AND {q(GROUP_COL)}=?", (str(r.get(key)), group)).fetchone()
+                if old:
+                    cur = self.get_row(sheet, old[0]) or {}
+                    r = {**{k: v for k, v in cur.items() if k != "_row"}, **r}
+                self.save_row(sheet, old[0] if old else None, {**r, GROUP_COL: group}, commit=False)
             done[sheet] = len(rows)
         for sheet, items in (settings or {}).items():
             for k, v in items:
