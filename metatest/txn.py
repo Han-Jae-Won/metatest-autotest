@@ -44,5 +44,5 @@ def expected_match(expected, actual):
     expected = str(expected).strip()
     if expected.startswith("!"):
         # '!00' = 기관이 00이 아닌 응답코드를 회신. 무응답·연결 오류는 해당하지 않는다
-        return actual not in expected[1:].split("|") + ["TIMEOUT", "CONN_ERROR", "BUILD_ERROR"]
+        return actual not in expected[1:].split("|") + ["TIMEOUT", "CONN_ERROR", "BUILD_ERROR", "PARSE_ERROR"]
     return actual in [e.strip() for e in expected.split("|")]

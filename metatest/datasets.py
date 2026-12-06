@@ -29,6 +29,10 @@ def sample_server_data():
          "메타 등록": "등록", "확인 상태": "확인"},
         {"인터페이스 ID": "IF-EAI-003", "인터페이스명": "회원 결제 등록", "구분": "EAI", "대상 기관·시스템": "대내 업무시스템", "연계 방식": "동기",
          "메타 등록": "등록", "확인 상태": "확인"},
+        {"인터페이스 ID": "IF-EAI-005", "인터페이스명": "가맹점 결제 등록 (XML 연계)", "구분": "EAI", "대상 기관·시스템": "대내 업무시스템",
+         "연계 방식": "동기", "요청 형식": "XML", "응답 형식": "XML", "메타 등록": "등록", "확인 상태": "확인"},
+        {"인터페이스 ID": "IF-EAI-006", "인터페이스명": "정산 결과 통보 (요청 JSON, 응답 전문)", "구분": "EAI", "대상 기관·시스템": "대내 업무시스템",
+         "연계 방식": "동기", "요청 형식": "JSON", "응답 형식": "전문", "메타 등록": "등록", "확인 상태": "확인"},
     ]
     F, E, A = "FEP", "EAI", 10000
     m = {"member_no": "1000012345", "cust_name": "홍길동"}
@@ -61,6 +65,11 @@ def sample_server_data():
         _case("TC-SMP-E12", E, "IF-EAI-003", "예외", "업무시스템 2초 지연 (test_flag DL)", "타임아웃 전에 00", {**m, "amount": 5000, "test_flag": "DL"}, "00",
               "대내 업무시스템"),
         _case("TC-SMP-E13", E, "IF-EAI-003", "정상", "등록 후 취소", "취소 00", {**m, "amount": 5000, "_mode": "cancel"}, "00", "대내 업무시스템"),
+        _case("TC-SMP-E21", E, "IF-EAI-005", "정상", "XML 요청 → XML 응답 정상", "00, XML로 응답", {**m, "amount": 7000}, "00", "대내 업무시스템"),
+        _case("TC-SMP-E22", E, "IF-EAI-005", "오류", "XML 업무 거절 (test_flag E1)", "51 거절", {**m, "amount": 7000, "test_flag": "E1"}, "51",
+              "대내 업무시스템"),
+        _case("TC-SMP-E31", E, "IF-EAI-006", "정상", "JSON 요청 → 고정길이 전문 응답", "00, 전문 응답을 레이아웃대로 읽음", {**m, "amount": 3000}, "00",
+              "대내 업무시스템"),
         _case("TC-SMP-X99", F, "IF-FEP-001", "정상", "[연습] 일부러 틀린 기대값 → 결함 자동 등록 확인", "실패 + 결함관리대장 자동 등록",
               {"amount": A}, "05"),
         _case("TC-SMP-M01", F, "IF-FEP-001", "예외", "[수동] 재전송 중 원응답이 늦게 도착", "늦은 응답을 버리고 재전송 결과 하나만 반영", None, None),
@@ -100,7 +109,7 @@ def sample_server_data():
 
 DATASETS = {
     "sample": {"그룹": "샘플 서버 연습", "제목": "샘플 서버 연습 데이터",
-               "설명": "샘플 서버(sample-server)의 동작에 맞춘 연습용 데이터. 인터페이스 4개, 케이스 23개(정상·거절·지연·무응답·재전송·중복·"
+               "설명": "샘플 서버(sample-server)의 동작에 맞춘 연습용 데이터. 인터페이스 6개(JSON·XML·전문 형식 포함), 케이스 26개(정상·거절·지연·무응답·재전송·중복·"
                      "포맷 오류·취소·동시 발사·결함 연습), 성능 시나리오 6개, 장애·복구 시나리오 5개. 설정 파일 config.sample-server.yaml과 짝."},
     "card": {"그룹": "카드사 FEP·EAI 85개", "제목": "카드사 FEP·EAI 85개 인터페이스",
              "설명": "카드사 대내외 인터페이스 85개(FEP 56, EAI 29, 가정값)와 테스트 케이스 331건, 성능 시나리오 10개, 장애·복구 시나리오 12개. "
@@ -119,4 +128,5 @@ def load_dataset(db, key, group=None, replace=True, log=print):
             raise FileNotFoundError(f"카드사 데이터 파일이 없습니다: {CARD_XLSX}")
         done = db.import_excel(CARD_XLSX, replace=replace, log=log, group=group)
         db.create_group(group, info["설명"])
+    db.fill_formats(group)                       # 형식이 빈 인터페이스: FEP = 전문, EAI = JSON
     return group, done

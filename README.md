@@ -47,6 +47,21 @@ python -m metatest db-export --db metatest.db --group "샘플 서버 연습" -o 
 `--group`을 빼면 모든 그룹이 대상입니다. GUI의 '데이터 전체 삭제'(지금 그룹 / 모든 그룹)는 `삭제`를 입력해야 실행되고, 지우기 전에 `metatest_백업_날짜.db`를 만듭니다. 서버 목록과 기본 기준값은 남습니다.
 예전 DB를 열면 기존 데이터는 '기본' 그룹으로 옮겨집니다.
 
+### 요청·응답 형식 (JSON · XML · 전문)
+
+인터페이스 목록의 **요청 형식**·**응답 형식** 칸에서 인터페이스마다 고릅니다 (요청과 응답이 달라도 됨). 새 인터페이스의 기본은 JSON입니다.
+비워 두면 설정 파일을 따릅니다 (`protocol: tcp` = 전문, `http` = JSON). 설정 파일에 `request_format`·`response_format`(json·xml·fixed), `xml_root`(기본 message)를 직접 적어도 됩니다.
+
+| 형식 | 모양 | HTTP Content-Type / Accept |
+| --- | --- | --- |
+| JSON | `{"amount": "10000", ...}` | application/json |
+| XML | `<message><amount>10000</amount>...</message>` | application/xml |
+| 전문 | 레이아웃대로 자리수를 채운 고정길이 (숫자 앞 0, 글자 뒤 공백, 한글 2바이트) | text/plain (TCP는 4자리 길이헤더) |
+
+기능·성능·장애복구·1건 보내기·JMeter 스크립트가 모두 이 형식으로 보내고 읽습니다. k6는 JSON·XML만 (전문은 JMeter).
+GUI의 **🔄 입력 만들기·변환**(별도 화면)에서 인터페이스 레이아웃으로 입력 틀을 만들고, JSON·XML·전문 사이에서 바꾸고, 항목별 자리수를 점검한 뒤 테스트 케이스나 1건 보내기로 가져갈 수 있습니다.
+샘플 서버 EAI(9102)는 세 형식을 모두 받습니다 (샘플 데이터 IF-EAI-005 = XML, IF-EAI-006 = JSON 요청 → 전문 응답).
+
 ## 엑셀을 직접 쓰는 방식 (예전 방식, 계속 지원)
 
 1. Claude 시트(테스트 케이스·결함 관리대장)를 **.xlsx로 내려받습니다** (시트 화면의 다운로드).
@@ -113,6 +128,7 @@ python metatest_gui.py        (Windows: gui.bat 더블클릭)
 ![단계별 진행](docs/gui_단계별진행.png)
 ![테스트 데이터](docs/gui_테스트데이터.png)
 ![테스트 그룹](docs/gui_테스트그룹.png)
+![입력 만들기·변환](docs/gui_입력변환.png)
 ![1건 보내 보기](docs/gui_단건전송.png)
 
 ## 샘플 FEP·EAI 서버 (Spring Boot)

@@ -24,6 +24,14 @@ metatest 툴을 **실제 서버처럼 동작하는 대상**에 돌려 보기 위
 포트·전문 레이아웃·관리 명령이 파이썬 모의 서버와 같아서 **툴 코드는 그대로** 쓰고 설정 파일만
 `config.sample-server.yaml`로 바꾸면 됩니다. (모의 서버와 동시에 띄우면 포트가 겹칩니다.)
 
+## EAI 요청·응답 형식
+
+`POST /if/{인터페이스ID}`는 요청을 Content-Type으로, 응답을 Accept로 구분합니다.
+- `application/json` (기본): 필드 이름으로 주고받음
+- `application/xml`: `<message><필드>값</필드>...</message>` (요청 루트 이름은 아무거나)
+- `text/plain`: 고정길이 전문. 레이아웃은 `application.yml`의 `app.eai.layout` (툴 config의 `layouts.eai_json`과 같음), EUC-KR
+- 형식이 틀리거나 전문 길이가 다르면 응답코드 30(포맷 오류)
+
 ## 실행
 
 Java 21 필요.

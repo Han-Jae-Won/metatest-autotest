@@ -1,18 +1,18 @@
 """전문 송수신 (TCP 길이헤더+고정길이 전문, HTTP JSON)."""
 import asyncio
-import json
 import time
 import urllib.request
 import urllib.error
 
 from . import layout as L
+from . import msgformat as MF
 
 
 class Result:
     __slots__ = ("status", "fields", "elapsed_ms", "detail", "sent_at", "expect")
 
     def __init__(self, status, fields=None, elapsed_ms=0.0, detail="", sent_at=0.0):
-        self.status = status          # OK | TIMEOUT | CONN_ERROR | BUILD_ERROR
+        self.status = status          # OK | TIMEOUT | CONN_ERROR | BUILD_ERROR(전문 못 만듦) | PARSE_ERROR(응답 형식 다름)
         self.fields = fields or {}
         self.elapsed_ms = elapsed_ms
         self.detail = detail
@@ -51,6 +51,9 @@ class TcpClient:
         self.req_layout = layouts[conf["request_layout"]]
         self.res_layout = layouts[conf.get("response_layout", conf["request_layout"])]
         self.keep = conf.get("keep_alive", True)
+        self.req_fmt = MF.norm(conf.get("request_format"), "fixed")
+        self.res_fmt = MF.norm(conf.get("response_format"), "fixed")
+        self.root = conf.get("xml_root", "message")
         self._rw = None
 
     async def _conn(self):
@@ -73,7 +76,7 @@ class TcpClient:
         sent_at = time.time()
         t0 = time.perf_counter()
         try:
-            body = raw_body if raw_body is not None else L.build(self.req_layout, fields, self.enc)
+            body = raw_body if raw_body is not None else MF.encode(fields, self.req_fmt, self.req_layout, self.enc, self.root)
         except L.LayoutError as e:
             return Result("BUILD_ERROR", detail=str(e), sent_at=sent_at)
         try:
@@ -88,7 +91,12 @@ class TcpClient:
             el = (time.perf_counter() - t0) * 1000
             if not self.keep:
                 await self.close()
-            return Result("OK", L.parse(self.res_layout, data, self.enc), el, sent_at=sent_at)
+            try:
+                res = MF.decode(data, self.res_fmt, self.res_layout, self.enc)
+            except Exception as e:
+                return Result("PARSE_ERROR", elapsed_ms=el, sent_at=sent_at,
+                              detail=f"응답을 {MF.label(self.res_fmt)} 형식으로 읽지 못함: {e} | 받은 내용: {data[:200]!r}")
+            return Result("OK", res, el, sent_at=sent_at)
         except asyncio.TimeoutError:
             await self.close()
             return Result("TIMEOUT", elapsed_ms=(time.perf_counter() - t0) * 1000,
@@ -103,28 +111,47 @@ class HttpClient:
     """요청 필드를 JSON으로 POST하고 응답 JSON을 필드로 받는다."""
 
     def __init__(self, conf, layouts=None):
+        layouts = layouts or {}
         self.url = conf["url"]
         self.timeout = float(conf.get("timeout_sec", 5))
-        self.headers = {"Content-Type": "application/json; charset=utf-8"}
+        self.enc = conf.get("encoding", "euc-kr")
+        self.req_fmt = MF.norm(conf.get("request_format"), "json")
+        self.res_fmt = MF.norm(conf.get("response_format"), "json")
+        self.root = conf.get("xml_root", "message")
+        self.req_layout = layouts.get(conf.get("request_layout")) or []
+        self.res_layout = layouts.get(conf.get("response_layout", conf.get("request_layout"))) or self.req_layout
+        ct = MF.CONTENT_TYPES[self.req_fmt]
+        if self.req_fmt == "fixed":
+            ct = f"text/plain; charset={self.enc}"
+        self.headers = {"Content-Type": ct, "Accept": MF.CONTENT_TYPES[self.res_fmt].split(";")[0]}
         self.headers.update(conf.get("headers", {}))
 
     async def close(self):
         pass
 
-    def _post(self, fields):
-        req = urllib.request.Request(self.url, json.dumps(fields, ensure_ascii=False).encode(),
-                                     self.headers, method="POST")
+    def _post(self, body):
+        req = urllib.request.Request(self.url, body, self.headers, method="POST")
         with urllib.request.urlopen(req, timeout=self.timeout) as r:
-            return json.loads(r.read().decode() or "{}")
+            return r.read()
 
     async def send(self, fields, raw_body=None, gate=None):
+        try:
+            body = raw_body if raw_body is not None else MF.encode(fields, self.req_fmt, self.req_layout, self.enc, self.root)
+        except L.LayoutError as e:
+            return Result("BUILD_ERROR", detail=str(e), sent_at=time.time())
         if gate is not None:
             await gate.wait()
         sent_at = time.time()
         t0 = time.perf_counter()
         try:
-            res = await asyncio.to_thread(self._post, fields)
-            return Result("OK", res, (time.perf_counter() - t0) * 1000, sent_at=sent_at)
+            data = await asyncio.to_thread(self._post, body)
+            el = (time.perf_counter() - t0) * 1000
+            try:
+                res = MF.decode(data, self.res_fmt, self.res_layout, self.enc)
+            except Exception as e:
+                return Result("PARSE_ERROR", elapsed_ms=el, sent_at=sent_at,
+                              detail=f"응답을 {MF.label(self.res_fmt)} 형식으로 읽지 못함: {e} | 받은 내용: {data[:200]!r}")
+            return Result("OK", res, el, sent_at=sent_at)
         except (TimeoutError, urllib.error.URLError) as e:
             st = "TIMEOUT" if "timed out" in str(e) else "CONN_ERROR"
             return Result(st, elapsed_ms=(time.perf_counter() - t0) * 1000, detail=str(e), sent_at=sent_at)

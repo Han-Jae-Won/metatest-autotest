@@ -7,6 +7,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 /** 고정길이 전문 조립·분해. */
@@ -17,12 +18,18 @@ public class Layout {
     private final Charset charset;
     private final int length;
 
+    @Autowired
     public Layout(AppProperties props) {
-        if (props.getLayout().isEmpty()) {
-            throw new IllegalStateException("app.layout 이 비어 있습니다");
+        this(props.getLayout(), props.getEncoding());
+    }
+
+    /** 다른 레이아웃(예: EAI 전문)용 */
+    public Layout(List<FieldDef> fields, String encoding) {
+        if (fields == null || fields.isEmpty()) {
+            throw new IllegalStateException("전문 레이아웃이 비어 있습니다");
         }
-        this.fields = props.getLayout();
-        this.charset = Charset.forName(props.getEncoding());
+        this.fields = fields;
+        this.charset = Charset.forName(encoding);
         this.length = fields.stream().mapToInt(FieldDef::getLength).sum();
     }
 

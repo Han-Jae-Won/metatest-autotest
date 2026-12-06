@@ -62,6 +62,18 @@ app:
     delay-flag-ms: 2000
   eai:
     backend-timeout-ms: 5000
+    # EAI 를 고정길이 전문(Content-Type/Accept: text/plain)으로 주고받을 때 레이아웃 (툴 config 의 layouts.eai_json 과 같게)
+    # JSON(application/json, 기본)·XML(application/xml)은 필드 이름으로 주고받으므로 길이와 상관없다
+    layout:
+      - {name: msg_type,  length: 4,  type: N}
+      - {name: txn_id,    length: 20, type: AN}
+      - {name: if_id,     length: 12, type: AN}
+      - {name: member_no, length: 10, type: N}
+      - {name: cust_name, length: 20, type: AN}
+      - {name: amount,    length: 12, type: N}
+      - {name: test_flag, length: 2,  type: AN}
+      - {name: resp_code, length: 2,  type: AN}
+      - {name: resp_msg,  length: 40, type: AN}
 
 logging:
   level:

@@ -142,6 +142,8 @@ def main(argv=None):
     except DrmError as e:
         print(e, file=sys.stderr)
         return 2
+    from .config import apply_formats
+    apply_formats(cfg, book)
     try:
         if a.command == "export-load":
             from .loadgen import export

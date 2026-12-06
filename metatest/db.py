@@ -19,7 +19,8 @@ SHEET_IFS, SHEET_CASES, SHEET_DEFECTS, SHEET_PERF, SHEET_DR = "인터페이스�
 
 # 시트별: (키 열, 기본 열 목록, 자동 계산 열)
 SHEETS = {
-    SHEET_IFS: ("인터페이스 ID", ["인터페이스 ID", "인터페이스명", "구분", "대상 기관·시스템", "연계 방식", "메타 등록", "확인 상태",
+    SHEET_IFS: ("인터페이스 ID", ["인터페이스 ID", "인터페이스명", "구분", "대상 기관·시스템", "연계 방식", "요청 형식", "응답 형식",
+                              "메타 등록", "확인 상태",
                               "케이스 수", "성공 수", "커버리지"], ["케이스 수", "성공 수", "커버리지"]),
     SHEET_CASES: ("TC ID", ["TC ID", "테스트 단계", "구분", "인터페이스 ID", "대상(기관·시스템)", "시나리오 유형", "테스트 내용", "기대 결과",
                             "요청 데이터", "기대 응답코드", "수행 결과", "실제 결과", "결함 ID", "수행자", "수행일"], []),
@@ -123,15 +124,22 @@ class TestDB:
         c.execute("CREATE TABLE IF NOT EXISTS _meta (k TEXT PRIMARY KEY, v)")
         c.execute("CREATE TABLE IF NOT EXISTS _groups (이름 TEXT PRIMARY KEY, 설명 TEXT, 만든날 TEXT, 순서 INTEGER)")
         orphan = 0
+        new_formats = False
         for sheet, (_, cols_, _) in SHEETS.items():
             c.execute(f"CREATE TABLE IF NOT EXISTS {q(sheet)} (_row INTEGER PRIMARY KEY, {q(GROUP_COL)}, " + ", ".join(q(x) for x in cols_) + ")")
-            if GROUP_COL not in self.columns(sheet):
-                c.execute(f"ALTER TABLE {q(sheet)} ADD COLUMN {q(GROUP_COL)}")
+            have = self.columns(sheet)
+            for col in [GROUP_COL] + cols_:            # 새 버전에서 늘어난 열 (예: 요청 형식·응답 형식)
+                if col not in have:
+                    c.execute(f"ALTER TABLE {q(sheet)} ADD COLUMN {q(col)}")
+                    if col == "응답 형식":
+                        new_formats = True
             orphan += c.execute(f"UPDATE {q(sheet)} SET {q(GROUP_COL)}=? WHERE COALESCE({q(GROUP_COL)}, '')=''",
                                 (DEFAULT_GROUP,)).rowcount
         if orphan:                                    # 그룹 기능 이전 데이터는 '기본' 그룹으로
             self.create_group(DEFAULT_GROUP, "그룹 기능 이전에 만든 데이터", commit=False)
         c.commit()
+        if new_formats:                               # 형식 열이 새로 생긴 예전 DB: FEP = 전문, EAI = JSON
+            self.fill_formats()
 
     def seed_defaults(self):
         for sheet, items in DEFAULT_SETTINGS.items():
@@ -141,6 +149,28 @@ class TestDB:
             for s in DEFAULT_SERVERS:
                 self.save_server(None, {**{"호스트": "127.0.0.1"}, **DEFAULT_PORTS, **s})
         self.con.commit()
+
+    def fill_formats(self, group=None):
+        """요청·응답 형식이 빈 인터페이스를 채운다: FEP = 전문, 그 밖(EAI 등) = JSON."""
+        n = 0
+        for col in ("요청 형식", "응답 형식"):
+            sql = (f"UPDATE {q(SHEET_IFS)} SET {q(col)} = CASE WHEN UPPER(COALESCE(구분,''))='FEP' THEN '전문' ELSE 'JSON' END "
+                   f"WHERE COALESCE({q(col)}, '')=''")
+            args = ()
+            if group is not None:
+                sql += f" AND {q(GROUP_COL)}=?"
+                args = (group,)
+            n += self.con.execute(sql, args).rowcount
+        self.con.commit()
+        return n
+
+    def interface_formats(self, group=None):
+        """{인터페이스 ID: (요청 형식, 응답 형식)} (빈 값은 None)"""
+        out = {}
+        for r in self.rows(SHEET_IFS, group=group)[1]:
+            if r.get("인터페이스 ID"):
+                out[str(r["인터페이스 ID"]).strip()] = (r.get("요청 형식") or None, r.get("응답 형식") or None)
+        return out
 
     def columns(self, sheet):
         return [r[1] for r in self.con.execute(f"PRAGMA table_info({q(sheet)})") if r[1] != "_row"]
@@ -452,6 +482,7 @@ class TestDB:
             book.close()
         self.con.commit()
         self.refresh_derived()
+        self.fill_formats(group)
         return done
 
     def load_rows(self, group, data, settings=None, desc=None, replace=True):

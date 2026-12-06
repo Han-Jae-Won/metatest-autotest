@@ -169,36 +169,67 @@ def _sampler(cfg, itf, burst=False):
     if c.get("protocol", "tcp") == "tcp":
         cj = json.dumps(_tcp_cfg(cfg, itf, burst), ensure_ascii=False).replace("'''", "")
         return _jsr223(label, f"def CFG_JSON = '''{cj}'''\n" + GROOVY_TCP)
-    # HTTP
+    # HTTP (요청·응답 형식: JSON / XML / 전문)
     from urllib.parse import urlparse
+    from . import msgformat as MF
     u = urlparse(c["url"])
     pf = cfg.get("protocol_fields", {})
-    body = dict(itf["data"])
+    req_fmt, res_fmt = MF.norm(c.get("request_format"), "json"), MF.norm(c.get("response_format"), "json")
+    enc, root = c.get("encoding", "euc-kr"), c.get("xml_root", "message")
+    body = {k: str(v) for k, v in itf["data"].items()}
     tid = pf.get("txn_id_field", "txn_id")
-    body[tid] = "${__P(BURST_TXN)}" if burst else "${__time(yyyyMMddHHmmssSSS)}${__Random(100,999)}"
+    tid_expr = "${__P(BURST_TXN)}" if burst else "${__time(yyyyMMddHHmmssSSS)}${__Random(100,999)}"
+    ph = "T" * int(pf.get("txn_id_length", 20))          # 자리 표시 → JMeter 함수로 바꿈
+    body[tid] = ph
     if pf.get("if_id_field"):
         body.setdefault(pf["if_id_field"], itf["id"])
+    if pf.get("msg_type_field"):
+        body.setdefault(pf["msg_type_field"], pf.get("default_msg_type", "0200"))
+    if req_fmt == "fixed":
+        lay = cfg["layouts"][c["request_layout"]]
+        body_text = MF.encode(body, "fixed", lay, enc, strict=False).decode(enc)
+    else:
+        body_text = MF.encode(body, req_fmt, None, enc, root).decode("utf-8")
+    body_text = body_text.replace(ph, tid_expr)
     code_f = pf.get("code_field", "resp_code")
     ok = [str(x) for x in pf.get("success_codes", ["00"])] + ([str(x) for x in pf.get("duplicate_codes", ["94"])] if burst else [])
-    assertion = (f"def j = new groovy.json.JsonSlurper().parseText(prev.getResponseDataAsString())\n"
-                 f"def code = (j['{code_f}'] ?: '').toString()\n"
+    if res_fmt == "xml":
+        read_code = f"def code = new groovy.xml.XmlSlurper().parseText(prev.getResponseDataAsString())['{code_f}'].text().trim()\n"
+    elif res_fmt == "fixed":
+        res_lay = cfg["layouts"][c.get("response_layout", c["request_layout"])]
+        off = 0
+        ln = 2
+        for fd in res_lay:
+            if fd["name"] == code_f:
+                ln = int(fd["length"])
+                break
+            off += int(fd["length"])
+        read_code = f"def b = prev.getResponseData()\ndef code = b.length >= {off + ln} ? new String(b, {off}, {ln}, '{enc}').trim() : 'SHORT'\n"
+    else:
+        read_code = (f"def j = new groovy.json.JsonSlurper().parseText(prev.getResponseDataAsString())\n"
+                     f"def code = (j['{code_f}'] ?: '').toString()\n")
+    ctype = {"json": "application/json; charset=utf-8", "xml": "application/xml; charset=utf-8", "fixed": f"text/plain; charset={enc}"}[req_fmt]
+    accept = MF.CONTENT_TYPES[res_fmt].split(";")[0]
+    assertion = (read_code +
                  f"if (!{json.dumps(ok)}.contains(code)) {{ AssertionResult.setFailure(true); AssertionResult.setFailureMessage('응답코드 ' + code) }}\n"
                  + ("if (code == '" + str(pf.get('success_codes', ['00'])[0]) + "') synchronized(props) { props.put('BURST_OK_CNT', ((props.get('BURST_OK_CNT') ?: 0) as int) + 1) }\n" if burst else ""))
     return ('<HTTPSamplerProxy guiclass="HttpTestSampleGui" testclass="HTTPSamplerProxy" testname="' + escape(label) + '" enabled="true">'
             '<boolProp name="HTTPSampler.postBodyRaw">true</boolProp>'
             '<elementProp name="HTTPsampler.Arguments" elementType="Arguments"><collectionProp name="Arguments.arguments">'
             '<elementProp name="" elementType="HTTPArgument"><boolProp name="HTTPArgument.always_encode">false</boolProp>'
-            + _s("Argument.value", json.dumps(body, ensure_ascii=False)) + _s("Argument.metadata", "=")
+            + _s("Argument.value", body_text) + _s("Argument.metadata", "=")
             + '</elementProp></collectionProp></elementProp>'
             + _s("HTTPSampler.domain", u.hostname) + _s("HTTPSampler.port", u.port or (443 if u.scheme == "https" else 80))
             + _s("HTTPSampler.protocol", u.scheme) + _s("HTTPSampler.path", u.path or "/") + _s("HTTPSampler.method", "POST")
-            + _s("HTTPSampler.contentEncoding", "UTF-8")
+            + _s("HTTPSampler.contentEncoding", enc if req_fmt == "fixed" else "UTF-8")
             + _p("intProp", "HTTPSampler.connect_timeout", int(float(c.get("timeout_sec", 5)) * 1000))
             + _p("intProp", "HTTPSampler.response_timeout", int(float(c.get("timeout_sec", 5)) * 1000))
             + '</HTTPSamplerProxy><hashTree>'
-            '<HeaderManager guiclass="HeaderPanel" testclass="HeaderManager" testname="JSON" enabled="true"><collectionProp name="HeaderManager.headers">'
-            '<elementProp name="" elementType="Header">' + _s("Header.name", "Content-Type") + _s("Header.value", "application/json; charset=utf-8")
-            + '</elementProp></collectionProp></HeaderManager><hashTree/>'
+            '<HeaderManager guiclass="HeaderPanel" testclass="HeaderManager" testname="' + MF.label(req_fmt) + ' → ' + MF.label(res_fmt)
+            + '" enabled="true"><collectionProp name="HeaderManager.headers">'
+            '<elementProp name="" elementType="Header">' + _s("Header.name", "Content-Type") + _s("Header.value", ctype) + '</elementProp>'
+            '<elementProp name="" elementType="Header">' + _s("Header.name", "Accept") + _s("Header.value", accept) + '</elementProp>'
+            '</collectionProp></HeaderManager><hashTree/>'
             '<JSR223Assertion guiclass="TestBeanGUI" testclass="JSR223Assertion" testname="응답코드 확인" enabled="true">'
             + _s("scriptLanguage", "groovy") + _s("parameters", "") + _s("filename", "") + _s("cacheKey", "true") + _s("script", assertion)
             + '</JSR223Assertion><hashTree/></hashTree>')
@@ -307,12 +338,23 @@ export function setup() {
   return { burstTxn: txn() };
 }
 
+const esc = v => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const CT = { json: 'application/json; charset=utf-8', xml: 'application/xml; charset=utf-8' };
+
 function send(itf, txnId) {
   const body = Object.assign({}, itf.data, { [TXN_FIELD]: txnId });
-  const res = http.post(itf.url, JSON.stringify(body), {
-    headers: { 'Content-Type': 'application/json; charset=utf-8' }, timeout: itf.timeout, tags: { if_id: itf.id } });
+  const text = itf.req === 'xml'
+    ? `<${itf.root}>` + Object.entries(body).map(([k, v]) => `<${k}>${esc(v)}</${k}>`).join('') + `</${itf.root}>`
+    : JSON.stringify(body);
+  const res = http.post(itf.url, text, {
+    headers: { 'Content-Type': CT[itf.req], 'Accept': CT[itf.res].split(';')[0] }, timeout: itf.timeout, tags: { if_id: itf.id } });
   let code = '';
-  try { code = String(res.json(CODE_FIELD)); } catch (e) { code = 'NO_JSON'; }
+  if (itf.res === 'xml') {
+    const m = new RegExp(`<${CODE_FIELD}>\\s*([^<]*?)\\s*</${CODE_FIELD}>`).exec(res.body || '');
+    code = m ? m[1] : 'NO_XML';
+  } else {
+    try { code = String(res.json(CODE_FIELD)); } catch (e) { code = 'NO_JSON'; }
+  }
   return { res, code };
 }
 
@@ -333,14 +375,19 @@ export default function (data) {
 
 
 def k6_script(cfg, itfs, crit):
+    from . import msgformat as MF
     pf = cfg.get("protocol_fields", {})
-    http_itfs = [i for i in itfs if i["conf"].get("protocol", "tcp") == "http"]
-    tcp = [i["id"] for i in itfs if i["conf"].get("protocol", "tcp") != "http"]
+
+    def fmts(i):
+        return MF.norm(i["conf"].get("request_format"), "json"), MF.norm(i["conf"].get("response_format"), "json")
+    http_itfs = [i for i in itfs if i["conf"].get("protocol", "tcp") == "http" and "fixed" not in fmts(i)]
+    tcp = [i["id"] for i in itfs if i not in http_itfs]
     excluded = ""
     if tcp:
-        excluded = (f"// TCP(고정길이 전문) 인터페이스 {len(tcp)}개는 k6 기본 기능으로 보낼 수 없어 뺐습니다 → load.jmx(JMeter)로 수행하세요.\n"
+        excluded = (f"// TCP 또는 고정길이 전문(EUC-KR) 인터페이스 {len(tcp)}개는 k6 기본 기능으로 보낼 수 없어 뺐습니다 → load.jmx(JMeter)로 수행하세요.\n"
                     "// " + ", ".join(tcp[:40]) + (" ..." if len(tcp) > 40 else ""))
     data = [{"id": i["id"], "name": i["name"], "url": i["conf"]["url"], "timeout": f'{float(i["conf"].get("timeout_sec", 5)):g}s',
+             "req": fmts(i)[0], "res": fmts(i)[1], "root": i["conf"].get("xml_root", "message"),
              "data": i["data"]} for i in http_itfs]
     rep = {"__N__": str(len(data)), "__TPS__": str(int(crit["tps"])), "__FIRST__": data[0]["id"] if data else "IF-ID",
            "__EXCLUDED__": excluded, "__INTERFACES__": json.dumps(data, ensure_ascii=False, indent=1),
@@ -376,7 +423,7 @@ def export(cfg, book, out_dir, what=("jmeter", "k6"), burst_if=None, burst_n=30,
         p = os.path.join(out_dir, "load_k6.js")
         open(p, "w", encoding="utf-8").write(s)
         files.append(p)
-        log(f"  k6: HTTP 인터페이스 {nh}개" + (f" (TCP {nt}개는 JMeter로)" if nt else ""))
+        log(f"  k6: HTTP 인터페이스 {nh}개" + (f" (TCP·전문 {nt}개는 JMeter로)" if nt else ""))
     for f in files:
         log(f"  생성: {f}")
     return files

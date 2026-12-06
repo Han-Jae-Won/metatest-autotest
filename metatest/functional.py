@@ -37,8 +37,8 @@ async def run_case(cfg, if_id, data, log):
     trail = []
     try:
         if mode == "malformed":
-            from . import layout as L
-            body = L.build(client.req_layout, fields, client.enc, strict=False)
+            from . import msgformat as MF
+            body = MF.encode(fields, client.req_fmt, client.req_layout, client.enc, client.root, strict=False)
             res = await client.send(fields, raw_body=body[:-int(data.get("_cut", 5))])
         else:
             res = await client.send(fields)

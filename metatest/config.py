@@ -36,4 +36,28 @@ def interface_conf(cfg, if_id):
     merged.update(conf)
     if "url" in merged:
         merged["url"] = merged["url"].replace("{IF_ID}", if_id)
+    # 인터페이스 목록의 '요청 형식'·'응답 형식'(JSON/XML/전문)이 있으면 설정 파일 값보다 우선
+    from .msgformat import norm
+    req, res = (cfg.get("_if_formats") or {}).get(if_id, (None, None))
+    if norm(req):
+        merged["request_format"] = norm(req)
+    if norm(res):
+        merged["response_format"] = norm(res)
     return merged
+
+
+def apply_formats(cfg, book):
+    """테스트 문서(엑셀·DB)의 인터페이스 목록에서 요청·응답 형식을 읽어 cfg에 넣는다."""
+    from . import excel_io as X
+    try:
+        t = book.table(X.SHEET_IFS, "인터페이스 ID")
+    except Exception:
+        return 0
+    out = {}
+    for r in t.rows():
+        iid = str(t.get(r, "인터페이스 ID") or "").strip()
+        if iid:
+            out[iid] = (t.get(r, "요청 형식", None) if t.has("요청 형식") else None,
+                        t.get(r, "응답 형식", None) if t.has("응답 형식") else None)
+    cfg["_if_formats"] = out
+    return len(out)

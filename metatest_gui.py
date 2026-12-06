@@ -32,6 +32,7 @@ sys.path.insert(0, str(ROOT))
 from metatest import helpdocs  # noqa: E402
 from metatest import db as DB  # noqa: E402
 from metatest import datasets as DS  # noqa: E402
+from metatest import msgformat as MF  # noqa: E402
 from metatest.gui_common import (COLORS, FRIENDLY, SHEET_HELP, Grid, Proc, RowDialog, State, admin_send,  # noqa: E402
                                  ai_available, chatbot_system, offline_answer, port_open, row_tag, search_help, tip)
 
@@ -62,7 +63,7 @@ JOB_NAMES = {"generate": "자동 만들기", "functional": "기능 테스트", "
              "all": "전체 테스트", "burst": "동시 발사", "export-load": "부하 스크립트 만들기"}
 ALL_GROUPS = "(모든 그룹)"
 PAGES = [("wizard", "🏠  단계별 진행"), ("data", "📋  테스트 데이터"), ("groups", "🗂  테스트 그룹"), ("server", "🖥  서버"),
-         ("single", "✉  1건 보내 보기"),
+         ("single", "✉  1건 보내 보기"), ("convert", "🔄  입력 만들기·변환"),
          ("results", "📊  결과·로그"), ("help", "❓  도움말·챗봇")]
 
 
@@ -109,6 +110,7 @@ class App(tk.Tk):
         self._page_groups(self.pages["groups"])
         self._page_server(self.pages["server"])
         self._page_single(self.pages["single"])
+        self._page_convert(self.pages["convert"])
         self._page_results(self.pages["results"])
         self._page_help(self.pages["help"])
         self.console_box = ttk.Frame(body)
@@ -226,7 +228,12 @@ class App(tk.Tk):
 
     def load_cfg(self):
         from metatest.config import load_config
-        return DB.apply_server(load_config(str(self.cfg_path())), dict(self.st.get("server") or {}))
+        cfg = DB.apply_server(load_config(str(self.cfg_path())), dict(self.st.get("server") or {}))
+        if self.db:                                  # 인터페이스 목록의 요청·응답 형식 (지금 그룹 것이 우선)
+            fm = self.db.interface_formats()
+            fm.update(self.db.interface_formats(self.st.get("group")) if self.st.get("group") else {})
+            cfg["_if_formats"] = fm
+        return cfg
 
     # ================================================================== 머리·메뉴·상태 표시줄
     def _build_header(self):
@@ -310,6 +317,8 @@ class App(tk.Tk):
             self.srv_list_load()
         elif key == "groups":
             self.groups_load()
+        elif key == "convert":
+            self.conv_reload()
 
     def _build_statusbar(self):
         bar = ttk.Frame(self, style="Bar.TFrame", padding=(10, 5))
@@ -917,6 +926,8 @@ class App(tk.Tk):
             init.update({"테스트 단계": "연계", "수행 결과": "미수행", "시나리오 유형": "정상", "기대 응답코드": "00"})
         if sheet == DB.SHEET_DEFECTS:
             init.update({"상태": "등록", "등록일": dt.date.today().isoformat(), "등급": "보통"})
+        if sheet == DB.SHEET_IFS:
+            init.update({"요청 형식": "JSON", "응답 형식": "JSON", "연계 방식": "동기", "확인 상태": "가정"})
         self._dialog(sheet, None, init, f"{FRIENDLY[sheet]} – 새 줄")
 
     def _next_id(self, sheet):
@@ -1592,14 +1603,17 @@ class App(tk.Tk):
         proto = conf.get("protocol", "tcp").lower()
         lname = conf.get("request_layout")
         layout = cfg.get("layouts", {}).get(lname) or []
-        self.cur = {"cfg": cfg, "conf": conf, "layout": layout, "proto": proto, "if_id": if_id}
+        req_fmt = MF.norm(conf.get("request_format"), "fixed" if proto == "tcp" else "json")
+        res_fmt = MF.norm(conf.get("response_format"), "fixed" if proto == "tcp" else "json")
+        self.cur = {"cfg": cfg, "conf": conf, "layout": layout, "proto": proto, "if_id": if_id, "req_fmt": req_fmt, "res_fmt": res_fmt}
         code_f = pf.get("code_field", "resp_code")
         req = [f for f in layout if not f.get("response") and f["name"] != code_f]
         sample = prefill if prefill is not None else self._case_sample(if_id)
         name = next((r.get("인터페이스명") for r in self.db.rows(DB.SHEET_IFS)[1] if r.get("인터페이스 ID") == if_id), "") or ""
         where = conf.get("url") if proto == "http" else f"{conf.get('host')}:{conf.get('port')}"
         total = sum(int(f["length"]) for f in layout)
-        self.if_info.configure(text=f"{if_id} {name}  ·  {'HTTP JSON' if proto == 'http' else 'TCP 고정길이'} → {where}"
+        self.if_info.configure(text=f"{if_id} {name}  ·  {'HTTP' if proto == 'http' else 'TCP'} → {where}  ·  "
+                                    f"요청 {MF.label(req_fmt)} / 응답 {MF.label(res_fmt)}"
                                     + (f"  ·  항목 {len(req)}개, 전문 {total}바이트" if layout else ""), fg=COLORS["primary_d"])
         adv = self.st.get("mode") == "고급"
         if not req:
@@ -1668,7 +1682,7 @@ class App(tk.Tk):
 
     def _collect(self, for_send=False):
         data = {k: v.get().strip() for k, v in self.form_vars.items()}
-        if self.cur["proto"] == "http":
+        if self.cur["req_fmt"] != "fixed":          # JSON·XML은 빈 항목을 보내지 않음
             data = {k: v for k, v in data.items() if v != ""}
         if self.v_extra.get().strip():
             try:
@@ -1682,6 +1696,12 @@ class App(tk.Tk):
         bad = [f"{f.get('label', f['name'])} ({lb.cget('text').lstrip('⚠ ')})" for f, var, lb in self.form_meta
                if str(lb.cget("fg")) == COLORS["bad"]]
         self.single_malformed = False
+        if bad and self.cur["req_fmt"] != "fixed":
+            if for_send and not messagebox.askyesno(
+                    "자리수 확인", "다음 항목이 레이아웃 자리수와 맞지 않습니다.\n\n  · " + "\n  · ".join(bad) +
+                    f"\n\n요청 형식이 {MF.label(self.cur['req_fmt'])}이라 그대로 보낼 수는 있습니다. 보낼까요?"):
+                return None
+            return data
         if bad:
             if not for_send:
                 return data
@@ -1705,9 +1725,12 @@ class App(tk.Tk):
             return
         cfg, conf, layout = self.cur["cfg"], self.cur["conf"], self.cur["layout"]
         fields = fill_fields(cfg, self.cur["if_id"], data)
-        out = [("=== 미리보기 (아직 보내지 않음)\n", "h")]
+        out = [(f"=== 미리보기 (아직 보내지 않음) · 요청 {MF.label(self.cur['req_fmt'])} / 응답 {MF.label(self.cur['res_fmt'])}\n", "h")]
         if self.cur["proto"] == "http":
-            out.append(("HTTP POST " + conf.get("url", "") + "\n" + json.dumps(fields, ensure_ascii=False, indent=1) + "\n\n", None))
+            out.append(("HTTP POST " + conf.get("url", "") + "\n", None))
+        if self.cur["req_fmt"] != "fixed":
+            out.append((MF.to_text(fields, self.cur["req_fmt"], layout, conf.get("encoding", "euc-kr"), conf.get("xml_root", "message"))
+                        + "\n\n", None))
         else:
             enc, hl = conf.get("encoding", "euc-kr"), int(conf.get("length_header", 4))
             try:
@@ -1715,8 +1738,10 @@ class App(tk.Tk):
             except L.LayoutError as e:
                 self._single_show(out + [(f"전문을 만들 수 없음: {e}\n\n", None)])
                 return
+            if self.cur["proto"] == "http":
+                hl = 0
             raw = frame(body, hl)
-            out.append((f"길이 '{raw[:hl].decode()}' + 본문 {len(body)}바이트\n", None))
+            out.append(((f"길이 '{raw[:hl].decode()}' + " if hl else "") + f"본문 {len(body)}바이트\n", None))
             pos = 0
             for f in layout:
                 ln = int(f["length"])
@@ -1748,7 +1773,7 @@ class App(tk.Tk):
         data = self._collect(for_send=True)
         if data is None:
             return
-        malformed = self.single_malformed and self.cur["proto"] != "http"
+        malformed = self.single_malformed and self.cur["req_fmt"] == "fixed"
         cfg, conf, if_id, layout = self.cur["cfg"], dict(self.cur["conf"]), self.cur["if_id"], self.cur["layout"]
         pf = cfg.get("protocol_fields", {})
         code_f = pf.get("code_field", "resp_code")
@@ -1762,7 +1787,7 @@ class App(tk.Tk):
                 raw = None
                 if malformed:
                     from metatest import layout as L
-                    raw = L.build_loose(client.req_layout, fields, client.enc)
+                    raw = L.build_loose(client.req_layout or layout, fields, client.enc)
 
                 async def go():
                     try:
@@ -1793,6 +1818,8 @@ class App(tk.Tk):
                 verdict, color = f"■ 거절·오류 응답 (응답코드 {code} {res.fields.get('resp_msg', '')})".strip(), COLORS["warn"]
             elif res.status == "TIMEOUT":
                 verdict, color = f"✖ 응답 없음 ({res.detail})", COLORS["bad"]
+            elif res.status == "PARSE_ERROR":
+                verdict, color = f"✖ 응답은 왔지만 {MF.label(self.cur['res_fmt'])} 형식으로 읽지 못함 (응답 형식 설정 확인)", COLORS["bad"]
             else:
                 verdict, color = f"✖ 연결 오류 – 서버에 연결하지 못했거나 연결이 끊김 ({res.detail})", COLORS["bad"]
             if malformed and res.status != "BUILD_ERROR":
@@ -1801,6 +1828,250 @@ class App(tk.Tk):
             self.ui(lambda: (self._single_show(lines), self.single_verdict.configure(text=verdict, fg=color),
                              self.lbl_last.configure(text=f"마지막 거래번호: {tid}"), self.v_txn.set(tid)))
         self.bg(work)
+
+    # ================================================================== 🔄 입력 만들기·변환 (별도 도구)
+    CONV_IN = ["자동 판별", "JSON", "XML", "전문"]
+    CONV_OUT = ["JSON", "XML", "전문", "케이스 요청 데이터"]
+
+    def _page_convert(self, p):
+        self.page_title(p, "입력 만들기·변환", "인터페이스의 전문 형식에 맞는 입력값을 만들고, JSON·XML·전문(고정길이) 사이에서 바꿉니다. "
+                                         "가진 자료가 어떤 모양이든 붙여 넣고 [변환]을 누르세요.", "tab_convert")
+        top = ttk.Frame(p)
+        top.pack(fill=tk.X)
+        ttk.Label(top, text="인터페이스", font=(self.fam, 12, "bold")).pack(side=tk.LEFT)
+        self.v_cv_if = tk.StringVar(value=self.s.get("single_if") or "IF-FEP-001")
+        self.cb_cv_if = ttk.Combobox(top, textvariable=self.v_cv_if, width=18, font=(self.fam, 12))
+        self.cb_cv_if.pack(side=tk.LEFT, padx=6)
+        self.cb_cv_if.bind("<<ComboboxSelected>>", lambda e: self.conv_reload())
+        self.cb_cv_if.bind("<Return>", lambda e: self.conv_reload())
+        self.cv_info = tk.Label(top, text="", fg=COLORS["primary_d"], font=(self.fam, 10), anchor="w", justify=tk.LEFT)
+        self.cv_info.pack(side=tk.LEFT, padx=8, fill=tk.X, expand=True)
+
+        bottom = ttk.Frame(p)
+        bottom.pack(fill=tk.X, side=tk.BOTTOM, pady=(6, 0))
+        self.cv_msg = tk.Label(bottom, text="", fg=COLORS["muted"], font=(self.fam, 10), anchor="w", justify=tk.LEFT, wraplength=900)
+        self.cv_msg.pack(fill=tk.X)
+        self.grid_cv = Grid(bottom, self.fam, height=6)
+        self.grid_cv.pack(fill=tk.X)
+
+        body = ttk.Frame(p)
+        body.pack(fill=tk.BOTH, expand=True, pady=(8, 0))
+        body.columnconfigure(0, weight=1)
+        body.columnconfigure(2, weight=1)
+        body.rowconfigure(1, weight=1)
+        lh = ttk.Frame(body)
+        lh.grid(row=0, column=0, sticky="ew")
+        ttk.Label(lh, text="입력", font=(self.fam, 12, "bold")).pack(side=tk.LEFT)
+        self.v_cv_src = tk.StringVar(value="자동 판별")
+        ttk.Combobox(lh, textvariable=self.v_cv_src, values=self.CONV_IN, state="readonly", width=10).pack(side=tk.LEFT, padx=6)
+        tip(ttk.Button(lh, text="빈 틀 만들기", command=self.conv_template),
+            "고른 인터페이스의 항목으로 예시값이 들어간 입력 틀을 만듭니다 (형식은 왼쪽 선택, 자동이면 JSON)").pack(side=tk.LEFT)
+        ttk.Button(lh, text="지우기", command=lambda: self.cv_in.delete("1.0", tk.END)).pack(side=tk.LEFT, padx=4)
+        rh = ttk.Frame(body)
+        rh.grid(row=0, column=2, sticky="ew")
+        ttk.Label(rh, text="결과", font=(self.fam, 12, "bold")).pack(side=tk.LEFT)
+        self.v_cv_dst = tk.StringVar(value="XML")
+        cb = ttk.Combobox(rh, textvariable=self.v_cv_dst, values=self.CONV_OUT, state="readonly", width=16)
+        cb.pack(side=tk.LEFT, padx=6)
+        cb.bind("<<ComboboxSelected>>", lambda e: self.conv_run(quiet=True))
+        ttk.Button(rh, text="복사", command=self.conv_copy).pack(side=tk.LEFT)
+        self.cv_in = ScrolledText(body, font=(self.mono, 10), width=40, height=12, wrap=tk.CHAR)
+        self.cv_in.grid(row=1, column=0, sticky="nsew")
+        mid = ttk.Frame(body)
+        mid.grid(row=1, column=1, padx=8)
+        ttk.Button(mid, text="변환 →", style="Primary.TButton", command=self.conv_run).pack(pady=4)
+        tip(ttk.Button(mid, text="← 결과를 입력으로", command=self.conv_swap), "결과를 왼쪽으로 옮겨 다시 다른 형식으로 바꿀 때").pack(pady=4)
+        self.cv_out = ScrolledText(body, font=(self.mono, 10), width=40, height=12, wrap=tk.CHAR)
+        self.cv_out.grid(row=1, column=2, sticky="nsew")
+        act = ttk.Frame(body)
+        act.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(6, 0))
+        tip(ttk.Button(act, text="＋ 테스트 케이스로 저장", command=self.conv_to_case),
+            "변환한 값으로 새 테스트 케이스를 만듭니다 (요청 데이터 칸에 들어감)").pack(side=tk.LEFT)
+        tip(ttk.Button(act, text="✉ 1건 보내기로 가져가기", command=self.conv_to_single),
+            "변환한 값을 '1건 보내 보기' 입력 칸에 채웁니다").pack(side=tk.LEFT, padx=6)
+        self.cv_fields = {}
+        self.after(400, self.conv_reload)
+
+    def _conv_ctx(self):
+        from metatest.config import interface_conf
+        if_id = self.v_cv_if.get().strip() or "default"
+        cfg = self.load_cfg()
+        conf = interface_conf(cfg, if_id)
+        proto = conf.get("protocol", "tcp").lower()
+        layout = cfg.get("layouts", {}).get(conf.get("request_layout")) or []
+        return {"cfg": cfg, "conf": conf, "if_id": if_id, "layout": layout, "enc": conf.get("encoding", "euc-kr"),
+                "root": conf.get("xml_root", "message"),
+                "req": MF.norm(conf.get("request_format"), "fixed" if proto == "tcp" else "json"),
+                "res": MF.norm(conf.get("response_format"), "fixed" if proto == "tcp" else "json")}
+
+    def conv_reload(self):
+        if not hasattr(self, "cb_cv_if"):
+            return
+        if hasattr(self, "cb_if"):
+            self.cb_cv_if.configure(values=self.cb_if.cget("values"))
+        try:
+            c = self._conv_ctx()
+        except Exception as e:
+            self.cv_info.configure(text=f"설정을 읽지 못했습니다: {e}", fg=COLORS["bad"])
+            return
+        total = sum(int(f["length"]) for f in c["layout"])
+        self.cv_info.configure(text=f"이 인터페이스: 요청 {MF.label(c['req'])} / 응답 {MF.label(c['res'])}  ·  "
+                                    + (f"레이아웃 {c['conf'].get('request_layout')} 항목 {len(c['layout'])}개, 전문 {total}바이트"
+                                       if c["layout"] else "레이아웃 없음 (전문 변환은 안 됨)"), fg=COLORS["primary_d"])
+
+    def conv_template(self):
+        try:
+            c = self._conv_ctx()
+        except Exception as e:
+            messagebox.showerror("빈 틀", str(e))
+            return
+        pf = c["cfg"].get("protocol_fields", {})
+        fields = {}
+        for f in c["layout"]:
+            n = f["name"]
+            if n == pf.get("txn_id_field"):
+                v = "{AUTO}"
+            elif n == pf.get("if_id_field"):
+                v = c["if_id"]
+            elif n == pf.get("msg_type_field"):
+                v = pf.get("default_msg_type", "0200")
+            elif f.get("response"):
+                v = ""
+            else:
+                vals = [str(x) for x in (f.get("values") or [])]
+                v = f.get("example", f.get("default", "" if not vals or "" in vals else vals[0]))
+            fields[n] = str(v)
+        sample = self._case_sample(c["if_id"])
+        fields.update({k: str(v) for k, v in sample.items() if k in fields})
+        src = self.v_cv_src.get()
+        fmt = {"JSON": "json", "XML": "xml", "전문": "fixed"}.get(src, "json")
+        if fmt != "fixed":
+            fields = {k: v for k, v in fields.items() if not next((f for f in c["layout"] if f["name"] == k), {}).get("response")}
+        if fmt == "fixed" and not c["layout"]:
+            messagebox.showinfo("빈 틀", "레이아웃이 없는 인터페이스라 전문 틀은 만들 수 없습니다.")
+            return
+        self.cv_in.delete("1.0", tk.END)
+        self.cv_in.insert("1.0", MF.to_text(fields, fmt, c["layout"], c["enc"], c["root"]))
+        self.cv_msg.configure(text="예시값이 들어간 틀입니다. 값을 고친 뒤 [변환 →]을 누르세요. {AUTO} = 거래번호 자동 채번", fg=COLORS["muted"])
+        self._conv_check(fields, c)
+
+    def conv_run(self, quiet=False):
+        text = self.cv_in.get("1.0", tk.END).rstrip("\n")
+        if not text.strip():
+            if not quiet:
+                messagebox.showinfo("변환", "왼쪽에 JSON, XML 또는 전문을 붙여 넣거나 [빈 틀 만들기]를 누르세요.")
+            return
+        try:
+            c = self._conv_ctx()
+        except Exception as e:
+            messagebox.showerror("변환", str(e))
+            return
+        src = {"JSON": "json", "XML": "xml", "전문": "fixed"}.get(self.v_cv_src.get())
+        dst_l = self.v_cv_dst.get()
+        dst = {"JSON": "json", "XML": "xml", "전문": "fixed"}.get(dst_l, "json")
+        guessed = src or MF.guess(text)
+        if "fixed" in (guessed, dst) and not c["layout"]:
+            self.cv_msg.configure(text="전문(고정길이)으로 읽거나 만들려면 인터페이스에 레이아웃이 있어야 합니다.", fg=COLORS["bad"])
+            return
+        try:
+            out, fields, warn = MF.convert(text, src, dst, c["layout"], c["enc"], c["root"])
+        except Exception as e:
+            self.cv_msg.configure(text=f"✖ {MF.label(guessed)}(으)로 읽지 못했습니다: {e}", fg=COLORS["bad"])
+            return
+        if dst_l == "케이스 요청 데이터":
+            pf = c["cfg"].get("protocol_fields", {})
+            skip = {pf.get("txn_id_field"), pf.get("if_id_field")} | {f["name"] for f in c["layout"] if f.get("response")}
+            keep = {k: v for k, v in fields.items() if k not in skip and v != ""}
+            if keep.get(pf.get("msg_type_field")) == pf.get("default_msg_type", "0200"):
+                keep.pop(pf.get("msg_type_field"))
+            out = json.dumps(keep, ensure_ascii=False)
+        self.cv_fields = fields
+        self.cv_out.delete("1.0", tk.END)
+        self.cv_out.insert("1.0", out)
+        note = f"{MF.label(guessed)} → {dst_l}" + (" (자동 판별)" if not src else "")
+        if dst == "fixed" and dst_l != "케이스 요청 데이터":
+            note += f", {len(out.encode(c['enc'], errors='replace'))}바이트"
+        bad = self._conv_check(fields, c)
+        if bad:
+            warn.append(f"레이아웃에 맞지 않는 항목 {bad}개 (아래 표의 빨간 줄)")
+        self.cv_msg.configure(text=("⚠ " + " / ".join(warn) + "   ·   " if warn else "✔ ") + note,
+                              fg=COLORS["warn"] if warn else COLORS["good"])
+
+    def _conv_check(self, fields, c):
+        rows, i = [], 0
+        names = set()
+        for f in c["layout"]:
+            i += 1
+            n = f["name"]
+            names.add(n)
+            v = fields.get(n, "")
+            try:
+                bl = len(str(v).encode(c["enc"]))
+            except UnicodeEncodeError:
+                bl = -1
+            typ = f.get("type", "AN").upper()
+            st = "응답 항목" if f.get("response") else "OK"
+            if bl < 0:
+                st = f"{c['enc']}로 못 바꾸는 글자"
+            elif bl > int(f["length"]):
+                st = f"자리수 초과 ({bl} > {f['length']})"
+            elif typ == "N" and v and not str(v).lstrip("-").isdigit() and v != "{AUTO}":
+                st = "숫자 아님"
+            elif n not in fields and not f.get("response"):
+                st = "없음 (빈 값으로 감)"
+            rows.append({"_row": i, "항목": f.get("label", n), "이름": n, "형식": f"{'숫자' if typ == 'N' else '글자'} {f['length']}",
+                         "값": v, "바이트": max(bl, 0), "점검": st})
+        for k, v in fields.items():
+            if k not in names:
+                i += 1
+                rows.append({"_row": i, "항목": "", "이름": k, "형식": "레이아웃에 없음", "값": v, "바이트": "", "점검": "전문에는 안 들어감"})
+        self._cv_bad = sum(1 for r in rows if r["점검"] not in ("OK", "응답 항목", "없음 (빈 값으로 감)", "전문에는 안 들어감"))
+        self.grid_cv.load(["항목", "이름", "형식", "값", "바이트", "점검"], rows,
+                          {"항목": 110, "이름": 110, "형식": 110, "값": 260, "바이트": 60, "점검": 220},
+                          lambda r: "ok" if r["점검"] == "OK" else ("warn" if r["점검"] in ("응답 항목", "없음 (빈 값으로 감)", "전문에는 안 들어감") else "bad"))
+        return self._cv_bad
+
+    def conv_swap(self):
+        out = self.cv_out.get("1.0", tk.END).rstrip("\n")
+        if not out.strip():
+            return
+        self.cv_in.delete("1.0", tk.END)
+        self.cv_in.insert("1.0", out)
+        self.v_cv_src.set({"케이스 요청 데이터": "JSON"}.get(self.v_cv_dst.get(), self.v_cv_dst.get()))
+
+    def conv_copy(self):
+        self.clipboard_clear()
+        self.clipboard_append(self.cv_out.get("1.0", tk.END).rstrip("\n"))
+        self.cv_msg.configure(text="결과를 복사했습니다 (Ctrl+V로 붙여 넣기).", fg=COLORS["good"])
+
+    def _conv_need(self):
+        if not self.cv_fields:
+            self.conv_run()
+        if not self.cv_fields:
+            return None
+        return self._conv_ctx()
+
+    def conv_to_case(self):
+        c = self._conv_need()
+        if not c:
+            return
+        pf = c["cfg"].get("protocol_fields", {})
+        skip = {pf.get("txn_id_field"), pf.get("if_id_field")} | {f["name"] for f in c["layout"] if f.get("response")}
+        data = {k: v for k, v in self.cv_fields.items() if k not in skip and v != ""}
+        kind = "EAI" if "EAI" in c["if_id"].upper() else "FEP"
+        init = {"TC ID": self._next_id(DB.SHEET_CASES), "테스트 단계": "연계", "구분": kind, "인터페이스 ID": c["if_id"],
+                "시나리오 유형": "정상", "수행 결과": "미수행", "기대 응답코드": "00",
+                "요청 데이터": json.dumps(data, ensure_ascii=False), "테스트 내용": "입력 만들기·변환에서 만든 요청"}
+        self._dialog(DB.SHEET_CASES, None, init, "테스트 케이스 – 새 줄 (변환한 값)")
+
+    def conv_to_single(self):
+        c = self._conv_need()
+        if not c:
+            return
+        self.v_if.set(c["if_id"])
+        self.show_page("single")
+        self._single_reload(prefill={k: v for k, v in self.cv_fields.items() if v != ""})
+        self.single_verdict.configure(text="변환한 값을 채웠습니다. 확인 후 '보내기'를 누르세요.", fg=COLORS["primary_d"])
 
     def _single_show(self, parts):
         for text, tag in parts:

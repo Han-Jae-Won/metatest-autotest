@@ -87,9 +87,13 @@ public class AppProperties {
     public static class Eai {
         /** 대내 업무시스템 응답 대기 시간 */
         private long backendTimeoutMs = 5000;
+        /** EAI 를 고정길이 전문(text/plain)으로 주고받을 때 쓰는 레이아웃 (테스트 툴 config 의 layouts.eai_json 과 같아야 한다) */
+        private List<FieldDef> layout = new ArrayList<>();
 
         public long getBackendTimeoutMs() { return backendTimeoutMs; }
         public void setBackendTimeoutMs(long v) { this.backendTimeoutMs = v; }
+        public List<FieldDef> getLayout() { return layout; }
+        public void setLayout(List<FieldDef> layout) { this.layout = layout; }
     }
 
     public String getEncoding() { return encoding; }

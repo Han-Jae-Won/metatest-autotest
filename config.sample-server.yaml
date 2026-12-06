@@ -52,7 +52,7 @@ layouts:
 # 인터페이스별 접속 정보. 시트의 '인터페이스 ID'로 찾고, 없으면 default를 쓴다.
 interfaces:
   default:
-    protocol: tcp           # tcp(4자리 길이헤더 + 고정길이) | http(JSON POST)
+    protocol: tcp           # tcp(4자리 길이헤더 + 본문) | http(POST). 본문 형식 기본: tcp=전문, http=JSON
     host: 127.0.0.1
     port: 9100
     length_header: 4
@@ -61,7 +61,10 @@ interfaces:
   "IF-EAI-*":               # 와일드카드: EAI 인터페이스는 모두 HTTP. {IF_ID}는 인터페이스 ID로 바뀐다
     protocol: http
     url: http://127.0.0.1:9102/if/{IF_ID}
-    request_layout: eai_json   # GUI 단건 전송 입력 항목 (HTTP는 JSON으로 보내므로 길이는 참고용)
+    request_layout: eai_json   # 항목 정의. 형식이 전문이면 이 자리수로 만들고, JSON·XML이면 자리수는 점검용
+    # request_format: json     # json | xml | fixed(전문). 인터페이스 목록의 '요청 형식'·'응답 형식'이 있으면 그것이 우선
+    # response_format: json
+    # xml_root: message
   # IF-FEP-001:
   #   protocol: tcp
   #   host: 10.10.1.21
