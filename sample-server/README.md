@@ -43,6 +43,9 @@ python -m metatest all -c config.sample-server.yaml -x samples\예시_테스트.
 
 ### 도커로 실행
 
+Windows에서는 툴 폴더의 **`docker_start.bat`**(기동: Docker 확인 → jar 준비 → `docker compose up -d --build` → 준비될 때까지 대기 → 상태 표시)과
+**`docker_stop.bat`**(중지, `docker_stop.bat reset`이면 원장 데이터까지 삭제)을 더블클릭하면 됩니다. 명령으로 하려면:
+
 ```
 cd sample-server
 mvn package -DskipTests              # 또는 미리 빌드한 jar 를 target/ 에 복사 (이미지는 이 jar 로 만든다)

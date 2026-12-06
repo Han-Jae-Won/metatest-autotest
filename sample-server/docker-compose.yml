@@ -7,6 +7,7 @@
 #  - 원장 SQLite 는 도커 볼륨(fep-data)에 둔다. Windows 폴더에 SQLite 를 두면 컨테이너와 파일 잠금이 맞지 않아서다.
 #    테스트 툴은 HTTP(/ledger/status)로 원장을 조회하므로 파일 경로가 필요 없다 (config.sample-server.yaml).
 #  - 로그는 ./logs 폴더에 그대로 남는다.
+name: sample-server        # 컨테이너 이름 고정 (sample-server-fep-1 등). 배치 파일이 이 이름으로 상태를 확인한다
 services:
   institution:
     build: .

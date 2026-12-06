@@ -63,7 +63,8 @@ python metatest_gui.py        (Windows: gui.bat 더블클릭)
 
 모의 서버보다 실제에 가까운 대상이 필요하면 `sample-server/`의 Java 서버를 씁니다.
 FEP(9100)가 가상 대외기관(9200)으로 실제 중계하고, 원장 DB·중복 체크·타임아웃 후 재조회·망취소·전문 로그를 갖췄습니다.
-포트와 관리 명령이 모의 서버와 같아 툴은 `-c config.sample-server.yaml`만 바꿔 돌립니다. 자세한 내용은 [sample-server/README.md](sample-server/README.md).
+포트와 관리 명령이 모의 서버와 같아 툴은 `-c config.sample-server.yaml`만 바꿔 돌립니다.
+도커로 띄우기: `docker_start.bat` 더블클릭, 끄기: `docker_stop.bat`. 자세한 내용은 [sample-server/README.md](sample-server/README.md).
 
 ## 2단계: 케이스 자동화 정의
 
