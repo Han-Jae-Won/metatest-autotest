@@ -195,6 +195,27 @@ class TestDB:
                 out[str(r["인터페이스 ID"]).strip()] = (e, m)
         return out
 
+    def fill_endpoints(self, group, pattern, method, only_kind=None, rowids=None, overwrite=False):
+        """엔드포인트·HTTP 메서드를 채운다. pattern 의 {IF_ID}는 그 줄의 인터페이스 ID. 돌려주는 값: 바꾼 줄 수"""
+        for c in ("엔드포인트", "HTTP 메서드"):
+            self.add_column(SHEET_IFS, c)
+        n = 0
+        for r in self.rows(SHEET_IFS, group=group)[1]:
+            if rowids is not None and r["_row"] not in rowids:
+                continue
+            if only_kind and str(r.get("구분") or "").upper() != only_kind:
+                continue
+            iid = str(r.get("인터페이스 ID") or "").strip()
+            if not iid:
+                continue
+            ep = r.get("엔드포인트") if (r.get("엔드포인트") and not overwrite) else (pattern.replace("{IF_ID}", iid) if pattern else r.get("엔드포인트"))
+            me = r.get("HTTP 메서드") if (r.get("HTTP 메서드") and not overwrite) else (method or r.get("HTTP 메서드"))
+            if ep != r.get("엔드포인트") or me != r.get("HTTP 메서드"):
+                self.con.execute(f"UPDATE {q(SHEET_IFS)} SET {q('엔드포인트')}=?, {q('HTTP 메서드')}=? WHERE _row=?", (ep, me, r["_row"]))
+                n += 1
+        self.con.commit()
+        return n
+
     def interface_servers(self, group=None):
         """{인터페이스 ID: 대상 서버 이름} (빈 값은 빠짐 = 기본 서버)"""
         out = {}

@@ -94,7 +94,8 @@ def run(cfg, book, only_pending=False, case_filter=None, log=print):
         t.ensure_col(COL_EXP)
         log("  '요청 데이터', '기대 응답코드' 열이 없어 새로 만들었습니다. 케이스별로 채운 뒤 다시 실행하세요")
     defects = book.table(X.SHEET_DEFECTS, "결함 ID") if book.has_sheet(X.SHEET_DEFECTS) else None
-    stats = {"성공": 0, "실패": 0, "건너뜀": 0}
+    stats = {"성공": 0, "실패": 0, "건너뜀": 0, "실행 불가": 0}
+    from .config import http_missing
     records = []
     for r in list(t.rows()):
         tc = str(t.get(r, "TC ID"))
@@ -113,6 +114,13 @@ def run(cfg, book, only_pending=False, case_filter=None, log=print):
             continue
         expected = t.get(r, COL_EXP) or "|".join(cfg.get("protocol_fields", {}).get("success_codes", ["00"]))
         if_id = str(t.get(r, "인터페이스 ID", "default"))
+        why = http_missing(cfg, if_id)
+        if why:                                  # 엔드포인트·방식 없는 HTTP 인터페이스: 보내지 않음 (실패·결함 아님)
+            t.set(r, "수행 결과", "실행 불가")
+            t.set(r, "실제 결과", f"[자동] {why}")
+            stats["실행 불가"] += 1
+            log(f"  {tc}: {why}")
+            continue
         try:
             res, trail, fields = asyncio.run(run_case(cfg, if_id, data, log))
         except Exception as e:  # 설정 오류 등

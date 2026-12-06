@@ -53,6 +53,11 @@ def collect(cfg, book, modes=("동기",)):
         if str(t.get(r, "확인 상태", "")) == "제외":
             continue
         conf = interface_conf(cfg, iid)
+        from .config import http_missing
+        why = http_missing(cfg, iid, conf)
+        if why:                                   # 엔드포인트·방식 없는 HTTP 인터페이스는 스크립트에서 뺀다
+            print(f"  {why} → 부하 스크립트에서 뺌")
+            continue
         out.append({"id": iid, "name": str(t.get(r, "인터페이스명", "")), "kind": str(t.get(r, "구분", "")),
                     "conf": conf, "data": normal.get(iid, default_data)})
     crit = {"tps": cfg.get("performance", {}).get("target_tps", 100), "p95": 1000, "avg": 300, "err": 0.001}

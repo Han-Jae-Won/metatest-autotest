@@ -21,6 +21,12 @@ async def fire(cfg, if_id, data, n=20, log=print):
     code_f = pf.get("code_field", "resp_code")
     succ = [str(x) for x in pf.get("success_codes", ["00"])]
     dup = [str(x) for x in pf.get("duplicate_codes", ["94"])]
+    from .config import http_missing
+    why = http_missing(cfg, if_id)
+    if why:
+        log(f"  {why}")
+        return {"txn_id": "", "sent": 0, "approved": 0, "duplicate_rejected": 0, "no_answer": 0, "spread_ms": 0.0,
+                "other": 0, "verdict": "BLOCKED", "summary": why}
     fields = fill_fields(cfg, if_id, {k: v for k, v in data.items() if not k.startswith("_")})
     conf = interface_conf(cfg, if_id)
     clients = [make_client(conf, cfg["layouts"]) for _ in range(n)]

@@ -12,7 +12,12 @@ class LoadRun:
     def __init__(self, cfg, mix, concurrency=None):
         """mix: [{if_id, data(요청 필드), weight}]"""
         self.cfg = cfg
-        self.mix = mix or [{"if_id": "default", "data": {}, "weight": 1}]
+        from .config import http_missing
+        mix = mix or [{"if_id": "default", "data": {}, "weight": 1}]
+        self.blocked = sorted({m.get("if_id", "default") for m in mix if http_missing(cfg, m.get("if_id", "default"))})
+        self.mix = [m for m in mix if m.get("if_id", "default") not in self.blocked]
+        if not self.mix:
+            raise RuntimeError(f"실행 불가: 거래 구성의 인터페이스({', '.join(self.blocked)})에 엔드포인트·HTTP 메서드가 없습니다")
         self.weights = [float(m.get("weight", 1)) for m in self.mix]
         self.concurrency = concurrency or int(cfg.get("load", {}).get("concurrency", 50))
         self.results = []          # (if_id, fields, Result)

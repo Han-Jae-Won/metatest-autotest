@@ -51,6 +51,8 @@ async def run_scenario(cfg, sc_conf, target_tps, level, duration, ramp, limits, 
     pf = cfg.get("protocol_fields", {})
     code_f, succ = pf.get("code_field", "resp_code"), pf.get("success_codes", ["00"])
     load = LoadRun(cfg, sc_conf.get("mix") or pc.get("mix"), pc.get("concurrency"))
+    if load.blocked:
+        log(f"    실행 불가로 거래 구성에서 뺀 인터페이스: {', '.join(load.blocked)} (엔드포인트·HTTP 메서드 미지정)")
     cpu, stop = [], asyncio.Event()
     cpu_task = asyncio.create_task(_cpu_sampler(pc["cpu_command"], cpu, stop)) if pc.get("cpu_command") else None
     await run_hook(sc_conf.get("before"), log)
@@ -135,7 +137,15 @@ def run(cfg, book, scale=1.0, only=None, log=print):
             pc = view.get("performance", {})
             sc_conf = (pc.get("by_type") or {}).get(str(t.get(r, "유형", "") or "").strip()) or pc.get("scenarios", {}).get(sid, {})
             log(f"    대상 서버: {view.get('_server')}")
-        s, note = asyncio.run(run_scenario(view, sc_conf, target, level, duration, ramp, limits, scale, log))
+        try:
+            s, note = asyncio.run(run_scenario(view, sc_conf, target, level, duration, ramp, limits, scale, log))
+        except RuntimeError as e:                    # 거래 구성이 모두 '실행 불가' (엔드포인트·방식 미지정)
+            if "실행 불가" not in str(e):
+                raise
+            log(f"    {e}")
+            t.set(r, "판정", "실행 불가")
+            t.set(r, "관찰 내용·병목", f"[자동 {X.today():%Y-%m-%d}] {e}")
+            continue
         t.set(r, "측정 TPS", round(s["tps"], 1))
         t.set(r, "평균 응답 (ms)", round(s["avg_ms"], 1) if s["avg_ms"] is not None else None)
         t.set(r, "95% 응답 (ms)", round(s["p95_ms"], 1) if s["p95_ms"] is not None else None)

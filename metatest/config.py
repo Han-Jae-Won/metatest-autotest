@@ -90,6 +90,7 @@ def apply_formats(cfg, book):
                         t.get(r, "응답 형식", None) if t.has("응답 형식") else None)
     cfg["_if_formats"] = out
     cfg["_if_http"] = {}
+    cfg["_if_http_check"] = True                     # 인터페이스 목록이 있으면 HTTP 인터페이스의 엔드포인트·방식을 검사
     if t.has("엔드포인트") or t.has("HTTP 메서드"):
         for r in t.rows():
             iid = str(t.get(r, "인터페이스 ID") or "").strip()
@@ -118,6 +119,25 @@ def apply_formats(cfg, book):
             ids.sort()
             print(f"대상 서버 '{name}': 인터페이스 {len(ids)}개 ({', '.join(ids[:5])}{' 외' if len(ids) > 5 else ''})")
     return len(out)
+
+
+def http_missing(cfg, if_id, conf=None):
+    """TCP가 아닌(HTTP) 인터페이스인데 인터페이스 목록의 엔드포인트나 HTTP 메서드가 비어 있으면 '실행 불가' 사유, 아니면 None.
+    인터페이스 목록을 읽은 경우(cfg["_if_http_check"])에만 검사한다."""
+    if not cfg.get("_if_http_check"):
+        return None
+    try:
+        conf = conf or interface_conf(cfg, if_id)
+    except KeyError:
+        return None
+    if str(conf.get("protocol", "tcp")).lower() == "tcp":
+        return None
+    ep, m = (cfg.get("_if_http") or {}).get(if_id, ("", ""))
+    miss = [n for n, v in (("엔드포인트", ep), ("HTTP 메서드", m)) if not str(v or "").strip()]
+    if not miss:
+        return None
+    return (f"실행 불가: {if_id} {'·'.join(miss)} 미지정 "
+            "(TCP가 아닌 인터페이스는 인터페이스 목록에 엔드포인트와 HTTP 메서드를 채워야 실행합니다)")
 
 
 def apply_endpoint(conf, ep, if_id, server_info=None):

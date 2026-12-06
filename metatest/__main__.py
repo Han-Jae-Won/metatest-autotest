@@ -119,11 +119,12 @@ def main(argv=None):
 
     if a.command == "burst":
         from .burst import fire
-        from .db import TestDB, apply_if_servers, is_db_path
-        if is_db_path(a.excel):                      # 인터페이스 목록의 '대상 서버'
-            db = TestDB(a.excel)
-            apply_if_servers(cfg, db, {**db.interface_servers(), **db.interface_servers(a.group)})
-            db.close()
+        from .db import DbBook, is_db_path
+        if is_db_path(a.excel):                      # 인터페이스 목록: 형식·구조·대상 서버·엔드포인트·방식
+            from .config import apply_formats
+            bk = DbBook(a.excel, a.group)
+            apply_formats(cfg, bk)
+            bk.close()
         if not a.if_id:
             ap.error("--if 인터페이스 ID가 필요합니다")
         s = asyncio.run(fire(cfg, a.if_id, json.loads(a.data), a.n))

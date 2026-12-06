@@ -166,6 +166,9 @@ python -m metatest generate -c config.sample-server.yaml -x metatest.db --group 
 케이스에 `_method`·`_endpoint` 키로 일부러 틀린 방식·주소를 보낼 수 있습니다. 샘플 서버는 `/api/...` REST 주소를 받습니다
 (sample-server/README.md).
 
+TCP가 아닌 인터페이스는 엔드포인트·HTTP 메서드가 비면 실행하지 않습니다: 케이스는 `실행 불가`(실패·결함 아님), 성능·장애 거래 구성과
+JMeter/k6에서는 빠지고, 동시 발사는 `BLOCKED`. GUI 인터페이스 표는 빨간 줄로 보이고 **🔗 주소·방식**으로 여러 줄을 한꺼번에 채웁니다.
+
 GUI 📋 테스트 데이터에서 줄을 고르고 **▶ 실행**을 누르면 케이스·인터페이스·성능/장애 시나리오·결함(연결 케이스)을 바로 실행하고
 결과를 같은 줄에 보여 줍니다.
 

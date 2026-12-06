@@ -72,6 +72,8 @@ async def run_scenario(cfg, sc, load_tps, log):
     pf = cfg.get("protocol_fields", {})
     code_f, succ, tid_f = pf.get("code_field", "resp_code"), pf.get("success_codes", ["00"]), pf["txn_id_field"]
     load = LoadRun(cfg, sc.get("mix") or cfg.get("performance", {}).get("mix"), fc.get("concurrency"))
+    if load.blocked:
+        log(f"    실행 불가로 거래 구성에서 뺀 인터페이스: {', '.join(load.blocked)} (엔드포인트·HTTP 메서드 미지정)")
     load.set_tps(load_tps)
     t_run = asyncio.create_task(load.run())
     await asyncio.sleep(float(fc.get("warmup_sec", 5)))
@@ -164,7 +166,15 @@ def run(cfg, book, only=None, log=print):
             vf = view.get("failover", {})
             sc = (vf.get("by_type") or {}).get(str(t.get(r, "장애 유형", "") or "").strip()) or vf.get("scenarios", {}).get(sid) or sc
         log(f"  {sid}: 부하 {load_tps:.0f}TPS에서 장애 유발" + (f" (대상 서버: {view.get('_server')})" if view is not cfg else ""))
-        res = asyncio.run(run_scenario(view, sc, load_tps, log))
+        try:
+            res = asyncio.run(run_scenario(view, sc, load_tps, log))
+        except RuntimeError as e:                    # 거래 구성이 모두 '실행 불가' (엔드포인트·방식 미지정)
+            if "실행 불가" not in str(e):
+                raise
+            log(f"    {e}")
+            t.set(r, "판정", "실행 불가")
+            t.set(r, "관찰 내용", f"[자동 {X.today():%Y-%m-%d}] {e}")
+            continue
         for col, k in (("장애 시점 거래 수", "G"), ("상태 확정 건수", "H"), ("상태 불명 건수", "I"),
                        ("중복 처리 건수", "J"), ("유실 건수", "K"), ("절체·복구 시간 (초)", "L")):
             t.set(r, col, res[k])

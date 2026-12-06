@@ -244,6 +244,7 @@ class App(tk.Tk):
             hh = self.db.interface_http()              # 엔드포인트·HTTP 메서드
             hh.update(self.db.interface_http(self.st.get("group")) if self.st.get("group") else {})
             cfg["_if_http"] = hh
+            cfg["_if_http_check"] = True             # TCP가 아닌 인터페이스는 엔드포인트·방식이 있어야 실행
             sm = self.db.interface_servers()            # 인터페이스별 '대상 서버' (비면 위에서 고른 기본 서버)
             sm.update(self.db.interface_servers(self.st.get("group")) if self.st.get("group") else {})
             DB.apply_if_servers(cfg, self.db, sm)
@@ -848,6 +849,8 @@ class App(tk.Tk):
         ttk.Button(btn, text="⧉ 복사", command=self.data_copy).pack(side=tk.LEFT)
         ttk.Button(btn, text="🗑 삭제", style="Danger.TButton", command=self.data_delete).pack(side=tk.LEFT, padx=6)
         tip(ttk.Button(btn, text="⇄ 그룹 이동", command=self.data_move), "선택한 줄을 다른 테스트 그룹으로 옮깁니다").pack(side=tk.LEFT)
+        tip(ttk.Button(btn, text="🔗 주소·방식", command=self.data_fill_http),
+            "고른 인터페이스의 엔드포인트와 HTTP 메서드를 한꺼번에 채웁니다 (TCP가 아닌 인터페이스는 꼭 있어야 실행)").pack(side=tk.LEFT, padx=(6, 0))
         tip(ttk.Button(btn, text="🖥 서버 지정", command=self.data_assign_server),
             "인터페이스 목록에서 고른 인터페이스(여러 개 가능)를 보낼 서버를 정합니다. 비우면 기본 서버").pack(side=tk.LEFT, padx=(6, 0))
         self.sel_send = ttk.Button(btn, text="✉ 1건 보내 보기", command=self.data_try_case)
@@ -874,8 +877,24 @@ class App(tk.Tk):
         if f:
             rows = [r for r in rows if any(f in str(v).lower() for k, v in r.items() if k != "_row" and v is not None)]
         widths = {"TC ID": 130, "인터페이스 ID": 110, "테스트 내용": 260, "요청 데이터": 240, "실제 결과": 240, "결함 내용": 300,
-                  "관찰 내용·병목": 300, "관찰 내용": 300, "인터페이스명": 160}
-        self.grid_data.load(cols, rows, widths, row_tag)
+                  "관찰 내용·병목": 300, "관찰 내용": 300, "인터페이스명": 160, "엔드포인트": 170, "HTTP 메서드": 90}
+        tagger = row_tag
+        self.data_help.configure(foreground=COLORS["muted"])
+        if sheet == DB.SHEET_IFS:                    # 엔드포인트·방식은 연계 방식 옆에 보이게
+            mv = [c for c in ("엔드포인트", "HTTP 메서드") if c in cols]
+            if mv and "연계 방식" in cols:
+                rest = [c for c in cols if c not in mv]
+                k = rest.index("연계 방식") + 1
+                cols = rest[:k] + mv + rest[k:]
+        if sheet == DB.SHEET_IFS:                    # HTTP인데 엔드포인트·방식이 빈 줄은 빨갛게
+            miss = self._http_missing_ids(rows)
+            if miss:
+                self.data_help.configure(foreground=COLORS["bad"])
+                self.data_help.configure(text=f"⛔ TCP가 아닌데 엔드포인트·HTTP 메서드가 빈 인터페이스 {len(miss)}개(빨간 줄)는 실행되지 않습니다. "
+                                              "줄을 고르고 [🔗 주소·방식]으로 한꺼번에 채우세요.  " + SHEET_HELP.get(sheet, ""))
+
+            tagger = (lambda r, miss=miss: "bad" if str(r.get("인터페이스 ID") or "").strip() in miss else row_tag(r))  # noqa: E731
+        self.grid_data.load(cols, rows, widths, tagger)
         total = self.db.count(sheet, group=grp)
         self.lbl_count.configure(text=f"[{grp or '모든 그룹'}] {len(rows)}줄 표시 / 전체 {total}줄")
         if sheet == DB.SHEET_CASES:
@@ -928,6 +947,11 @@ class App(tk.Tk):
                 json.loads(vals["요청 데이터"])
             except ValueError as e:
                 return f"요청 데이터가 JSON 형식이 아닙니다: {e}  예) {{\"amount\": 10000}}"
+        if sheet == DB.SHEET_IFS and vals.get("인터페이스 ID") and self._http_proto(str(vals["인터페이스 ID"]).strip()) != "tcp":
+            miss = [c for c in ("엔드포인트", "HTTP 메서드") if not str(vals.get(c) or "").strip()]
+            if miss and str(vals.get("확인 상태") or "") != "제외":
+                return (f"TCP가 아닌(HTTP) 인터페이스는 {'·'.join(miss)}을(를) 꼭 채워야 합니다. 예) 엔드포인트 /api/members, "
+                        "HTTP 메서드 POST  (테스트하지 않을 인터페이스면 확인 상태를 '제외'로)")
         name = str(vals.get("대상 서버") or "").strip()
         if sheet == DB.SHEET_IFS and name and not self.db.server(name):
             return f"'{name}' 서버가 등록되어 있지 않습니다. 🖥 서버 화면에서 먼저 등록하거나 칸을 비우세요 (비우면 기본 서버)"
@@ -1088,6 +1112,67 @@ class App(tk.Tk):
         self.refresh_summary()
         self.data_load()
 
+    def _http_proto(self, if_id, cfg=None):
+        from metatest.config import interface_conf
+        try:
+            return str(interface_conf(cfg or self.load_cfg(), if_id or "default").get("protocol", "tcp")).lower()
+        except Exception:
+            return "tcp"
+
+    def _http_missing_ids(self, rows):
+        """인터페이스 목록 줄 중 TCP가 아닌데 엔드포인트나 HTTP 메서드가 빈 인터페이스 ID 집합."""
+        try:
+            cfg = self.load_cfg()
+        except Exception:
+            return set()
+        out = set()
+        for r in rows:
+            iid = str(r.get("인터페이스 ID") or "").strip()
+            if iid and self._http_proto(iid, cfg) != "tcp" and not (str(r.get("엔드포인트") or "").strip()
+                                                                   and str(r.get("HTTP 메서드") or "").strip()):
+                out.add(iid)
+        return out
+
+    def data_fill_http(self):
+        """고른 인터페이스의 엔드포인트·HTTP 메서드를 한꺼번에 채운다. {IF_ID} = 그 줄의 인터페이스 ID."""
+        if self.v_sheet.get() != DB.SHEET_IFS:
+            if messagebox.askyesno("주소·방식", "엔드포인트·HTTP 메서드는 '인터페이스 목록' 표에서 채웁니다. 그 표로 갈까요?"):
+                self.open_table(DB.SHEET_IFS)
+            return
+        sel = self.grid_data.selected()
+        if not sel:
+            messagebox.showinfo("주소·방식", "채울 인터페이스 줄을 먼저 고르세요 (Ctrl·Shift로 여러 줄, Ctrl+A로 전체).")
+            return
+        win = tk.Toplevel(self)
+        win.title("엔드포인트·HTTP 메서드 한꺼번에 채우기")
+        win.transient(self)
+        ttk.Label(win, text=f"고른 인터페이스 {len(sel)}개").pack(anchor="w", padx=14, pady=(14, 4))
+        f = ttk.Frame(win)
+        f.pack(fill=tk.X, padx=14)
+        ttk.Label(f, text="엔드포인트").grid(row=0, column=0, sticky="w")
+        v_ep = tk.StringVar(value="/if/{IF_ID}")
+        ttk.Entry(f, textvariable=v_ep, width=40).grid(row=0, column=1, padx=6, pady=2)
+        ttk.Label(f, text="HTTP 메서드").grid(row=1, column=0, sticky="w")
+        v_m = tk.StringVar(value="POST")
+        ttk.Combobox(f, textvariable=v_m, values=["POST", "GET", "PUT", "PATCH", "DELETE"], state="readonly", width=10).grid(row=1, column=1, sticky="w", padx=6)
+        v_over = tk.BooleanVar(value=False)
+        ttk.Checkbutton(win, text="이미 채워진 칸도 덮어쓰기", variable=v_over).pack(anchor="w", padx=14, pady=(6, 0))
+        ttk.Label(win, text="{IF_ID}는 각 줄의 인터페이스 ID로 바뀝니다. 예) /if/{IF_ID} → /if/IF-EAI-001\n"
+                            "TCP(전문) 인터페이스는 이 칸을 쓰지 않습니다.", style="Hint.TLabel").pack(anchor="w", padx=14, pady=6)
+
+        def ok():
+            n = self.db.fill_endpoints(self.st.get("group"), v_ep.get().strip(), v_m.get().strip().upper(), rowids=set(sel),
+                                       overwrite=v_over.get())
+            self.log("GUI", f"엔드포인트·HTTP 메서드 채움: {n}줄")
+            win.destroy()
+            self.data_load(keep_scroll=True)
+            self._single_reload()
+        b = ttk.Frame(win)
+        b.pack(fill=tk.X, padx=14, pady=(4, 14))
+        ttk.Button(b, text="채우기", style="Primary.TButton", command=ok).pack(side=tk.RIGHT)
+        ttk.Button(b, text="취소", command=win.destroy).pack(side=tk.RIGHT, padx=6)
+        win.grab_set()
+
     def data_run(self):
         """테스트 데이터 화면에서 고른 줄을 바로 실행. 끝나면 같은 줄을 다시 골라 결과를 보여 준다."""
         sheet = self.v_sheet.get()
@@ -1131,6 +1216,23 @@ class App(tk.Tk):
                 return
         else:
             return
+        if cmd == "functional":                       # 엔드포인트·방식 없는 HTTP 인터페이스 케이스는 '실행 불가'로 남음
+            cases = {str(c.get("TC ID")): str(c.get("인터페이스 ID") or "") for c in self.db.rows(DB.SHEET_CASES, group=grp)[1]}
+            miss = self._http_missing_ids(self.db.rows(DB.SHEET_IFS, group=grp)[1])
+            known = {str(r.get("인터페이스 ID") or "").strip() for r in self.db.rows(DB.SHEET_IFS, group=grp)[1]}
+            cfg = self.load_cfg()
+            miss |= {cases.get(i, "") for i in ids if cases.get(i) and cases.get(i) not in known and self._http_proto(cases.get(i), cfg) != "tcp"}
+            bad = [i for i in ids if cases.get(i) in miss]
+            if bad:
+                names = sorted({cases[i] for i in bad})
+                if len(bad) == len(ids):
+                    messagebox.showwarning("실행 불가", f"고른 케이스 {len(ids)}건 모두 실행할 수 없습니다.\n\n"
+                                           f"엔드포인트·HTTP 메서드가 빈 HTTP 인터페이스: {', '.join(names)}\n\n"
+                                           "인터페이스 목록에서 채운 뒤 다시 실행하세요 ([🔗 주소·방식] 버튼).")
+                    return
+                if not messagebox.askyesno("일부 실행 불가", f"{len(bad)}건은 엔드포인트·HTTP 메서드가 빈 인터페이스({', '.join(names)})라 "
+                                                         f"보내지 않고 '실행 불가'로 표시됩니다.\n나머지 {len(ids) - len(bad)}건을 실행할까요?"):
+                    return
         keep = list(sel)
 
         def after(code):
@@ -1903,6 +2005,9 @@ class App(tk.Tk):
         size = f"{LY.total_length(layout)}바이트" + ("" if LY.is_fixed_size(layout) else "+반복") if layout else ""
         row_if = next((r for r in self.db.rows(DB.SHEET_IFS)[1] if r.get("인터페이스 ID") == if_id), {})
         warn = ""
+        from metatest.config import http_missing
+        if http_missing(cfg, if_id, conf):
+            warn += "  ⛔ 엔드포인트·HTTP 메서드가 비어 있어 보낼 수 없음 (인터페이스 목록에서 채우기)"
         for col, actual in (("요청 구조", st_req), ("응답 구조", st_res)):
             want = row_if.get(col)
             if LY.is_multi(want) and actual == "단건":
@@ -2231,6 +2336,13 @@ class App(tk.Tk):
                 return
         from metatest.transport import make_client
         from metatest.txn import fill_fields
+        from metatest.config import http_missing
+        why = http_missing(self.cur["cfg"], self.cur["if_id"], self.cur["conf"])
+        if why:
+            self.single_verdict.configure(text="⛔ " + why, fg=COLORS["bad"])
+            if messagebox.askyesno("실행 불가", why + "\n\n인터페이스 목록에서 이 인터페이스를 열어 채울까요?"):
+                self.open_table(DB.SHEET_IFS, self.cur["if_id"])
+            return
         data = self._collect(for_send=True)
         if data is None:
             return

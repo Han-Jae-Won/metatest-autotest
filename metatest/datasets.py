@@ -180,4 +180,8 @@ def load_dataset(db, key, group=None, replace=True, log=print):
         done = db.import_excel(CARD_XLSX, replace=replace, log=log, group=group)
         db.create_group(group, info["설명"])
     db.fill_formats(group)                       # 형식이 빈 인터페이스: FEP = 전문, EAI = JSON
+    if key == "card":                            # 가정 데이터: EAI(HTTP)는 샘플 서버 기본 주소 /if/{ID}, POST 로 채움
+        n = db.fill_endpoints(group, "/if/{IF_ID}", "POST", only_kind="EAI")
+        if n:
+            log(f"EAI 인터페이스 {n}개에 엔드포인트 /if/인터페이스ID · POST 를 가정값으로 채움 (실제 주소로 바꾸세요)")
     return group, done
