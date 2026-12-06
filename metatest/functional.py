@@ -10,6 +10,8 @@
   _resp_count  응답 반복 항목(다건)의 기대 건수. 다르면 실패. 예) 3, 0
   loose (_mode)  레이아웃 검사(최대 건수·자리수)를 하지 않고 그대로 보냄 (최대 초과 테스트)
   count_mismatch (_mode)  요청 다건의 건수 항목을 실제 행 수 + 1로 일부러 틀리게 보냄 (포맷 오류 기대)
+  _method   이 케이스만 HTTP 방식을 바꿔 보냄. 예) "GET" (방식이 틀리면 기대 응답코드 HTTP_405)
+  _endpoint 이 케이스만 다른 주소로 보냄. 예) "/api/nothing" (없는 주소면 HTTP_404)
   burst     같은 거래 _count건(기본 20)을 동시에 발사. 기대 응답코드 BURST_OK (이중 처리 없음)
 """
 import asyncio
@@ -32,6 +34,12 @@ async def run_case(cfg, if_id, data, log):
         res = Result("OK", {code_f: b["verdict"]}, b["spread_ms"], detail=b["summary"])
         return res, [], {"txn_id": b["txn_id"]}
     conf = interface_conf(cfg, if_id)
+    if data.get("_method") or data.get("_endpoint"):   # 이 케이스만 다른 HTTP 방식·주소로 (405·404 테스트)
+        from .config import apply_endpoint
+        conf = dict(conf)
+        if data.get("_method"):
+            conf["method"] = str(data["_method"]).upper()
+        apply_endpoint(conf, data.get("_endpoint"), if_id, cfg.get("_server_info"))
     client = make_client(conf, cfg["layouts"])
     p = cfg.get("protocol_fields", {})
     code_f = p.get("code_field", "resp_code")

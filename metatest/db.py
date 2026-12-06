@@ -19,7 +19,7 @@ SHEET_IFS, SHEET_CASES, SHEET_DEFECTS, SHEET_PERF, SHEET_DR = "인터페이스�
 
 # 시트별: (키 열, 기본 열 목록, 자동 계산 열)
 SHEETS = {
-    SHEET_IFS: ("인터페이스 ID", ["인터페이스 ID", "인터페이스명", "구분", "대상 기관·시스템", "연계 방식", "요청 형식", "응답 형식", "요청 구조", "응답 구조", "반복 항목", "대상 서버",
+    SHEET_IFS: ("인터페이스 ID", ["인터페이스 ID", "인터페이스명", "구분", "대상 기관·시스템", "연계 방식", "요청 형식", "응답 형식", "요청 구조", "응답 구조", "반복 항목", "대상 서버", "엔드포인트", "HTTP 메서드",
                               "메타 등록", "확인 상태",
                               "케이스 수", "성공 수", "커버리지"], ["케이스 수", "성공 수", "커버리지"]),
     SHEET_CASES: ("TC ID", ["TC ID", "테스트 단계", "구분", "인터페이스 ID", "대상(기관·시스템)", "시나리오 유형", "테스트 내용", "기대 결과",
@@ -184,6 +184,15 @@ class TestDB:
         for r in self.rows(SHEET_IFS, group=group)[1]:
             if r.get("인터페이스 ID"):
                 out[str(r["인터페이스 ID"]).strip()] = (r.get("요청 구조") or "", r.get("응답 구조") or "", r.get("반복 항목") or "")
+        return out
+
+    def interface_http(self, group=None):
+        """{인터페이스 ID: (엔드포인트, HTTP 메서드)} (둘 다 빈 줄은 빠짐)"""
+        out = {}
+        for r in self.rows(SHEET_IFS, group=group)[1]:
+            e, m = str(r.get("엔드포인트") or "").strip(), str(r.get("HTTP 메서드") or "").strip().upper()
+            if r.get("인터페이스 ID") and (e or m):
+                out[str(r["인터페이스 ID"]).strip()] = (e, m)
         return out
 
     def interface_servers(self, group=None):
@@ -728,6 +737,7 @@ def apply_server(cfg, srv):
         return cfg
     remap(cfg, srv)
     cfg["_server"] = srv.get("이름")
+    cfg["_server_info"] = dict(srv)
     return cfg
 
 

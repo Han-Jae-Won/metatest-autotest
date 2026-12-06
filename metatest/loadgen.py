@@ -194,11 +194,19 @@ def _sampler(cfg, itf, burst=False):
         body.setdefault(pf["if_id_field"], itf["id"])
     if pf.get("msg_type_field"):
         body.setdefault(pf["msg_type_field"], pf.get("default_msg_type", "0200"))
-    if req_fmt == "fixed":
-        lay = cfg["layouts"][c["request_layout"]]
+    method = str(c.get("method") or "POST").upper()
+    path = u.path or "/"
+    lay = cfg["layouts"].get(c.get("request_layout")) or []
+    if method in ("GET", "DELETE", "HEAD"):              # 항목을 주소 뒤 ?a=1&b=2 로
+        from urllib.parse import urlencode
+        q = {k: (json.dumps(v, ensure_ascii=False) if isinstance(v, (list, dict)) else str(v))
+             for k, v in (L.fill_counts(lay, body) if lay else body).items()}
+        path = path + "?" + ((u.query + "&") if u.query else "") + urlencode(q).replace(ph, tid_expr)
+        body_text = ""
+    elif req_fmt == "fixed":
         body_text = MF.encode(body, "fixed", lay, enc, strict=False).decode(enc)
     else:
-        body_text = MF.encode(body, req_fmt, None, enc, root).decode("utf-8")
+        body_text = MF.encode(body, req_fmt, lay, enc, root).decode("utf-8")
     body_text = body_text.replace(ph, tid_expr)
     code_f = pf.get("code_field", "resp_code")
     ok = [str(x) for x in pf.get("success_codes", ["00"])] + ([str(x) for x in pf.get("duplicate_codes", ["94"])] if burst else [])
@@ -216,14 +224,18 @@ def _sampler(cfg, itf, burst=False):
     assertion = (read_code +
                  f"if (!{json.dumps(ok)}.contains(code)) {{ AssertionResult.setFailure(true); AssertionResult.setFailureMessage('응답코드 ' + code) }}\n"
                  + ("if (code == '" + str(pf.get('success_codes', ['00'])[0]) + "') synchronized(props) { props.put('BURST_OK_CNT', ((props.get('BURST_OK_CNT') ?: 0) as int) + 1) }\n" if burst else ""))
+    if body_text:
+        args = ('<boolProp name="HTTPSampler.postBodyRaw">true</boolProp>'
+                '<elementProp name="HTTPsampler.Arguments" elementType="Arguments"><collectionProp name="Arguments.arguments">'
+                '<elementProp name="" elementType="HTTPArgument"><boolProp name="HTTPArgument.always_encode">false</boolProp>'
+                + _s("Argument.value", body_text) + _s("Argument.metadata", "=")
+                + '</elementProp></collectionProp></elementProp>')
+    else:                                                # GET·DELETE: 본문 없음 (항목은 path의 ?쿼리)
+        args = '<elementProp name="HTTPsampler.Arguments" elementType="Arguments"><collectionProp name="Arguments.arguments"/></elementProp>'
     return ('<HTTPSamplerProxy guiclass="HttpTestSampleGui" testclass="HTTPSamplerProxy" testname="' + escape(label) + '" enabled="true">'
-            '<boolProp name="HTTPSampler.postBodyRaw">true</boolProp>'
-            '<elementProp name="HTTPsampler.Arguments" elementType="Arguments"><collectionProp name="Arguments.arguments">'
-            '<elementProp name="" elementType="HTTPArgument"><boolProp name="HTTPArgument.always_encode">false</boolProp>'
-            + _s("Argument.value", body_text) + _s("Argument.metadata", "=")
-            + '</elementProp></collectionProp></elementProp>'
+            + args
             + _s("HTTPSampler.domain", u.hostname) + _s("HTTPSampler.port", u.port or (443 if u.scheme == "https" else 80))
-            + _s("HTTPSampler.protocol", u.scheme) + _s("HTTPSampler.path", u.path or "/") + _s("HTTPSampler.method", "POST")
+            + _s("HTTPSampler.protocol", u.scheme) + _s("HTTPSampler.path", path) + _s("HTTPSampler.method", method)
             + _s("HTTPSampler.contentEncoding", enc if req_fmt == "fixed" else "UTF-8")
             + _p("intProp", "HTTPSampler.connect_timeout", int(float(c.get("timeout_sec", 5)) * 1000))
             + _p("intProp", "HTTPSampler.response_timeout", int(float(c.get("timeout_sec", 5)) * 1000))
@@ -349,8 +361,16 @@ function send(itf, txnId) {
   const text = itf.req === 'xml'
     ? `<${itf.root}>` + Object.entries(body).map(([k, v]) => `<${k}>${esc(v)}</${k}>`).join('') + `</${itf.root}>`
     : JSON.stringify(body);
-  const res = http.post(itf.url, text, {
-    headers: { 'Content-Type': CT[itf.req], 'Accept': CT[itf.res].split(';')[0] }, timeout: itf.timeout, tags: { if_id: itf.id } });
+  const params = { headers: { 'Accept': CT[itf.res].split(';')[0] }, timeout: itf.timeout, tags: { if_id: itf.id } };
+  let res;
+  if (['GET', 'DELETE', 'HEAD'].includes(itf.method)) {   // 항목을 주소 뒤 ?a=1&b=2 로
+    const qs = Object.entries(body).map(([k, v]) => encodeURIComponent(k) + '=' +
+      encodeURIComponent(typeof v === 'object' ? JSON.stringify(v) : String(v))).join('&');
+    res = http.request(itf.method, itf.url + (itf.url.includes('?') ? '&' : '?') + qs, null, params);
+  } else {
+    params.headers['Content-Type'] = CT[itf.req];
+    res = http.request(itf.method, itf.url, text, params);
+  }
   let code = '';
   if (itf.res === 'xml') {
     const m = new RegExp(`<${CODE_FIELD}>\\s*([^<]*?)\\s*</${CODE_FIELD}>`).exec(res.body || '');
@@ -389,7 +409,7 @@ def k6_script(cfg, itfs, crit):
     if tcp:
         excluded = (f"// TCP 또는 고정길이 전문(EUC-KR) 인터페이스 {len(tcp)}개는 k6 기본 기능으로 보낼 수 없어 뺐습니다 → load.jmx(JMeter)로 수행하세요.\n"
                     "// " + ", ".join(tcp[:40]) + (" ..." if len(tcp) > 40 else ""))
-    data = [{"id": i["id"], "name": i["name"], "url": i["conf"]["url"], "timeout": f'{float(i["conf"].get("timeout_sec", 5)):g}s',
+    data = [{"id": i["id"], "name": i["name"], "url": i["conf"]["url"], "method": str(i["conf"].get("method") or "POST").upper(), "timeout": f'{float(i["conf"].get("timeout_sec", 5)):g}s',
              "req": fmts(i)[0], "res": fmts(i)[1], "root": i["conf"].get("xml_root", "message"),
              "data": i["data"]} for i in http_itfs]
     rep = {"__N__": str(len(data)), "__TPS__": str(int(crit["tps"])), "__FIRST__": data[0]["id"] if data else "IF-ID",

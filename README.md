@@ -156,6 +156,16 @@ python -m metatest generate -c config.sample-server.yaml -x metatest.db --group 
 장애를 일으키는 방법은 설정 파일 `failover.by_type`(장애 유형별, 우선)이나 `failover.scenarios`(ID별)에 적습니다. 성능도 `performance.by_type`이 같습니다.
 샘플 서버 설정에는 회선 단절·기관 무응답·기관 회선 단절·응답 끊김·네트워크 지연이 들어 있어 자동 생성한 시나리오가 바로 돕니다. 방법이 없는 시나리오는 건너뜀으로 표시됩니다.
 
+## 엔드포인트·HTTP 방식, 테스트 데이터 화면에서 바로 실행
+
+인터페이스 목록의 `엔드포인트`(경로 `/api/members` 또는 전체 주소)와 `HTTP 메서드`(POST 기본, GET·DELETE는 쿼리 문자열, PUT·PATCH)를
+모든 실행(1건 보내기·기능·성능·장애·동시 발사·JMeter/k6)이 따릅니다. HTTP 오류 상태는 응답코드 `HTTP_404`, `HTTP_405`로 나오고,
+케이스에 `_method`·`_endpoint` 키로 일부러 틀린 방식·주소를 보낼 수 있습니다. 샘플 서버는 `/api/...` REST 주소를 받습니다
+(sample-server/README.md).
+
+GUI 📋 테스트 데이터에서 줄을 고르고 **▶ 실행**을 누르면 케이스·인터페이스·성능/장애 시나리오·결함(연결 케이스)을 바로 실행하고
+결과를 같은 줄에 보여 줍니다.
+
 ## 인터페이스별 서버 지정
 
 인터페이스 목록의 `대상 서버` 칸에 테스트 DB에 등록한 서버 이름을 적으면 그 인터페이스만 그 서버로 보냅니다

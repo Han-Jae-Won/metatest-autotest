@@ -14,6 +14,11 @@ import org.springframework.context.annotation.Profile;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestMethod;
+import org.springframework.web.bind.annotation.RequestParam;
+
+import jakarta.servlet.http.HttpServletRequest;
 import org.w3c.dom.Element;
 import org.w3c.dom.Node;
 import org.w3c.dom.NodeList;
@@ -64,6 +69,58 @@ public class EaiController {
         this.props = props;
         this.eaiLayout = props.getEai().getLayout().isEmpty() ? null : new Layout(props.getEai().getLayout(), props.getEncoding());
         this.multi = new MultiRecord(props.getEncoding());
+    }
+
+    /** REST 형태 주소 → (허용 방식, 인터페이스 ID). 툴의 인터페이스 목록 '엔드포인트'·'HTTP 메서드' 연습용 */
+    static final Map<String, String[]> ROUTES = Map.of(
+            "/api/members", new String[]{"GET", "IF-EAI-001"},               // 회원 정보 조회
+            "/api/payments", new String[]{"POST", "IF-EAI-003"},             // 회원 결제 등록
+            "/api/merchant-payments", new String[]{"POST", "IF-EAI-005"},    // 가맹점 결제 등록 (XML)
+            "/api/settlements", new String[]{"PUT", "IF-EAI-006"},           // 정산 결과 통보
+            "/api/transactions", new String[]{"GET", "IF-EAI-007"},          // 카드 거래내역 조회
+            "/api/merchants/batch", new String[]{"POST", "IF-EAI-008"},      // 가맹점 일괄 등록
+            "/api/payments/batch", new String[]{"POST", "IF-EAI-009"});      // 결제 일괄 승인
+
+    /** /api/... : 주소가 없으면 404, 방식이 다르면 405. GET·DELETE 는 쿼리 문자열(?member_no=...)을 요청 항목으로 쓴다 */
+    @RequestMapping(path = "/api/**", method = {RequestMethod.GET, RequestMethod.POST, RequestMethod.PUT,
+            RequestMethod.PATCH, RequestMethod.DELETE})
+    public ResponseEntity<byte[]> api(HttpServletRequest http, @RequestParam Map<String, String> params,
+                                      @RequestBody(required = false) byte[] body,
+                                      @RequestHeader(value = "Content-Type", required = false) String contentType,
+                                      @RequestHeader(value = "Accept", required = false) String accept) throws Exception {
+        String path = http.getRequestURI().replaceAll("/+$", "");
+        String[] r = ROUTES.get(path);
+        if (r == null) {
+            msgLog.note("EAI-IN", "", "404 없는 주소 " + http.getMethod() + " " + path);
+            return ResponseEntity.status(404).contentType(MediaType.APPLICATION_JSON)
+                    .body(("{\"error\":\"없는 주소: " + path + "\"}").getBytes(StandardCharsets.UTF_8));
+        }
+        if (!r[0].equals(http.getMethod())) {
+            msgLog.note("EAI-IN", "", "405 방식 틀림 " + http.getMethod() + " " + path + " (허용 " + r[0] + ")");
+            return ResponseEntity.status(405).header("Allow", r[0]).contentType(MediaType.APPLICATION_JSON)
+                    .body(("{\"error\":\"" + path + " 는 " + r[0] + " 만 됩니다\"}").getBytes(StandardCharsets.UTF_8));
+        }
+        if ("GET".equals(r[0]) || "DELETE".equals(r[0])) {
+            return call(r[1], queryJson(params), "application/json", accept);
+        }
+        return call(r[1], body, contentType, accept);
+    }
+
+    /** GET /if/{ifId}?a=1&b=2 도 받는다 (POST 와 같은 처리) */
+    @GetMapping("/if/{ifId}")
+    public ResponseEntity<byte[]> callGet(@PathVariable String ifId, @RequestParam Map<String, String> params,
+                                          @RequestHeader(value = "Accept", required = false) String accept) throws Exception {
+        return call(ifId, queryJson(params), "application/json", accept);
+    }
+
+    /** 쿼리 항목 → JSON. 값이 [ 로 시작하면 반복 행(JSON 배열)으로 본다 */
+    private byte[] queryJson(Map<String, String> params) throws Exception {
+        Map<String, Object> m = new LinkedHashMap<>();
+        for (Map.Entry<String, String> e : params.entrySet()) {
+            String v = e.getValue() == null ? "" : e.getValue();
+            m.put(e.getKey(), v.trim().startsWith("[") ? json.readValue(v, List.class) : v);
+        }
+        return json.writeValueAsBytes(m);
     }
 
     @PostMapping("/if/{ifId}")

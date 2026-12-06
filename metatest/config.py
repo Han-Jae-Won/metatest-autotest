@@ -42,6 +42,12 @@ def interface_conf(cfg, if_id):
         merged["_server"] = srv.get("이름")
     if "url" in merged:
         merged["url"] = merged["url"].replace("{IF_ID}", if_id)
+    # 인터페이스 목록의 '엔드포인트'·'HTTP 메서드' (HTTP 연계만). 경로(/로 시작)면 설정 url의 주소·포트에 붙이고, http로 시작하면 그대로
+    ep, method = (cfg.get("_if_http") or {}).get(if_id, ("", ""))
+    if method:
+        merged["method"] = method
+    if ep:
+        apply_endpoint(merged, ep, if_id, srv or cfg.get("_server_info"))
     # 인터페이스 목록의 요청·응답 구조가 다건·조합인데 레이아웃에 반복 항목이 없으면, '반복 항목' 칸으로 반복 묶음을 만든다
     st = (cfg.get("_if_struct") or {}).get(if_id)
     if st:
@@ -83,6 +89,14 @@ def apply_formats(cfg, book):
             out[iid] = (t.get(r, "요청 형식", None) if t.has("요청 형식") else None,
                         t.get(r, "응답 형식", None) if t.has("응답 형식") else None)
     cfg["_if_formats"] = out
+    cfg["_if_http"] = {}
+    if t.has("엔드포인트") or t.has("HTTP 메서드"):
+        for r in t.rows():
+            iid = str(t.get(r, "인터페이스 ID") or "").strip()
+            e = str((t.get(r, "엔드포인트", "") if t.has("엔드포인트") else "") or "").strip()
+            m = str((t.get(r, "HTTP 메서드", "") if t.has("HTTP 메서드") else "") or "").strip().upper()
+            if iid and (e or m):
+                cfg["_if_http"][iid] = (e, m)
     cfg["_if_struct"] = {}
     for r in t.rows():
         iid = str(t.get(r, "인터페이스 ID") or "").strip()
@@ -104,3 +118,22 @@ def apply_formats(cfg, book):
             ids.sort()
             print(f"대상 서버 '{name}': 인터페이스 {len(ids)}개 ({', '.join(ids[:5])}{' 외' if len(ids) > 5 else ''})")
     return len(out)
+
+
+def apply_endpoint(conf, ep, if_id, server_info=None):
+    """HTTP 연계의 url을 엔드포인트로 바꾼다 (제자리). 경로(/api/x)면 지금 url의 주소·포트에 붙이고, http로 시작하면 그대로
+    (127.0.0.1·기본 포트는 server_info 서버 값으로). TCP 연계는 그대로."""
+    ep = str(ep or "").strip()
+    if not ep or str(conf.get("protocol", "tcp")).lower() != "http":
+        return conf
+    from urllib.parse import urlsplit
+    if ep.lower().startswith(("http://", "https://")):
+        url = ep
+        if server_info:
+            from .db import remap
+            url = remap(url, server_info)
+    else:
+        u = urlsplit(conf.get("url") or "http://127.0.0.1:9102/")
+        url = f"{u.scheme}://{u.netloc}" + (ep if ep.startswith("/") else "/" + ep)
+    conf["url"] = url.replace("{IF_ID}", if_id)
+    return conf

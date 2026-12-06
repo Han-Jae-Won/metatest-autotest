@@ -32,6 +32,21 @@ metatest 툴을 **실제 서버처럼 동작하는 대상**에 돌려 보기 위
 - `text/plain`: 고정길이 전문. 레이아웃은 `application.yml`의 `app.eai.layout` (툴 config의 `layouts.eai_json`과 같음), EUC-KR
 - 형식이 틀리거나 전문 길이가 다르면 응답코드 30(포맷 오류)
 
+## REST 주소 (/api/...)
+
+`POST /if/{인터페이스ID}`(그리고 `GET /if/{ID}?항목=값`) 말고도 실제 시스템처럼 주소와 방식이 정해진 경로가 있습니다.
+방식이 틀리면 405(Allow 헤더), 없는 주소면 404. GET은 쿼리 문자열이 요청 항목입니다 (반복 행은 JSON 배열 글).
+
+| 방식 | 주소 | 인터페이스 |
+|---|---|---|
+| GET | /api/members | IF-EAI-001 회원 정보 조회 |
+| POST | /api/payments | IF-EAI-003 회원 결제 등록 |
+| POST | /api/merchant-payments | IF-EAI-005 가맹점 결제 등록 (XML) |
+| PUT | /api/settlements | IF-EAI-006 정산 결과 통보 |
+| GET | /api/transactions | IF-EAI-007 카드 거래내역 조회 |
+| POST | /api/merchants/batch | IF-EAI-008 가맹점 일괄 등록 |
+| POST | /api/payments/batch | IF-EAI-009 결제 일괄 승인 |
+
 ## 다건·단건+다건 인터페이스 (IF-EAI-007, 008, 009)
 
 `eai/MultiRecord.java`가 처리합니다. 형식은 위와 같이 Content-Type/Accept로 정합니다.

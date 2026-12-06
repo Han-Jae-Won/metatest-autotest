@@ -237,6 +237,9 @@ class App(tk.Tk):
             ss = self.db.interface_structs()            # 요청·응답 구조와 반복 항목 (다건·조합)
             ss.update(self.db.interface_structs(self.st.get("group")) if self.st.get("group") else {})
             cfg["_if_struct"] = ss
+            hh = self.db.interface_http()              # 엔드포인트·HTTP 메서드
+            hh.update(self.db.interface_http(self.st.get("group")) if self.st.get("group") else {})
+            cfg["_if_http"] = hh
             sm = self.db.interface_servers()            # 인터페이스별 '대상 서버' (비면 위에서 고른 기본 서버)
             sm.update(self.db.interface_servers(self.st.get("group")) if self.st.get("group") else {})
             DB.apply_if_servers(cfg, self.db, sm)
@@ -829,15 +832,18 @@ class App(tk.Tk):
         self.advanced(ttk.Button(tools, text="다른 DB 파일 열기", command=self.db_open_other), side=tk.RIGHT, padx=(6, 0))
         btn = ttk.Frame(p)                       # 버튼은 표 위에 둔다 (작은 화면에서도 보이도록)
         btn.pack(fill=tk.X, pady=(0, 6))
+        tip(ttk.Button(btn, text="▶ 실행", style="Primary.TButton", command=self.data_run),
+            "고른 줄을 바로 테스트합니다. 케이스 = 기능 테스트, 인터페이스 = 그 인터페이스의 케이스 전부, "
+            "성능·장애 시나리오 = 그 시나리오, 결함 = 연결된 케이스 재실행. 결과는 같은 줄에 바로 반영됩니다").pack(side=tk.LEFT, padx=(0, 10))
         ttk.Button(btn, text="＋ 추가", style="Primary.TButton", command=self.data_add).pack(side=tk.LEFT)
         ttk.Button(btn, text="✎ 고치기", command=self.data_edit).pack(side=tk.LEFT, padx=6)
-        ttk.Button(btn, text="⧉ 복사해서 추가", command=self.data_copy).pack(side=tk.LEFT)
+        ttk.Button(btn, text="⧉ 복사", command=self.data_copy).pack(side=tk.LEFT)
         ttk.Button(btn, text="🗑 삭제", style="Danger.TButton", command=self.data_delete).pack(side=tk.LEFT, padx=6)
-        tip(ttk.Button(btn, text="⇄ 다른 그룹으로", command=self.data_move), "선택한 줄을 다른 테스트 그룹으로 옮깁니다").pack(side=tk.LEFT)
+        tip(ttk.Button(btn, text="⇄ 그룹 이동", command=self.data_move), "선택한 줄을 다른 테스트 그룹으로 옮깁니다").pack(side=tk.LEFT)
         tip(ttk.Button(btn, text="🖥 서버 지정", command=self.data_assign_server),
             "인터페이스 목록에서 고른 인터페이스(여러 개 가능)를 보낼 서버를 정합니다. 비우면 기본 서버").pack(side=tk.LEFT, padx=(6, 0))
-        self.sel_send = ttk.Button(btn, text="이 케이스 1건 보내 보기", command=self.data_try_case)
-        self.sel_send.pack(side=tk.LEFT, padx=12)
+        self.sel_send = ttk.Button(btn, text="✉ 1건 보내 보기", command=self.data_try_case)
+        self.sel_send.pack(side=tk.LEFT, padx=6)
         self.legend = ttk.Label(p, text="줄 색: 초록 = 성공·적합·종료, 빨강 = 실패·부적합, 주황 = 아직 안 함·처리 중", style="Hint.TLabel")
         self.legend.pack(side=tk.BOTTOM, anchor="e")
         self.grid_data = Grid(p, self.fam, height=8)
@@ -865,7 +871,7 @@ class App(tk.Tk):
         total = self.db.count(sheet, group=grp)
         self.lbl_count.configure(text=f"[{grp or '모든 그룹'}] {len(rows)}줄 표시 / 전체 {total}줄")
         if sheet == DB.SHEET_CASES:
-            self.sel_send.pack(side=tk.LEFT, padx=12)
+            self.sel_send.pack(side=tk.LEFT, padx=6)
         else:
             self.sel_send.pack_forget()
         self._settings_box(sheet)
@@ -1073,6 +1079,68 @@ class App(tk.Tk):
         self._fill_group_combo()
         self.refresh_summary()
         self.data_load()
+
+    def data_run(self):
+        """테스트 데이터 화면에서 고른 줄을 바로 실행. 끝나면 같은 줄을 다시 골라 결과를 보여 준다."""
+        sheet = self.v_sheet.get()
+        sel = self.grid_data.selected()
+        shown = [int(i) for i in self.grid_data.tree.get_children()]
+        if not sel:
+            if not shown:
+                messagebox.showinfo("실행", "실행할 줄이 없습니다.")
+                return
+            if not messagebox.askyesno("실행", f"고른 줄이 없습니다. 지금 표에 보이는 {len(shown)}줄을 모두 실행할까요?\n"
+                                              "(몇 줄만 하려면 '아니요'를 누르고 줄을 고르세요. Ctrl·Shift로 여러 줄)"):
+                return
+            sel = shown
+        rows = [self.db.get_row(sheet, r) for r in sel]
+        grp = self.st.get("group")
+        extra, cmd = [], "functional"
+        if sheet == DB.SHEET_CASES:
+            ids = [str(r.get("TC ID")) for r in rows if r.get("TC ID")]
+        elif sheet == DB.SHEET_IFS:
+            ifs = {str(r.get("인터페이스 ID")) for r in rows}
+            ids = [str(c.get("TC ID")) for c in self.db.rows(DB.SHEET_CASES, group=grp)[1] if str(c.get("인터페이스 ID")) in ifs]
+            if not ids:
+                messagebox.showinfo("실행", "고른 인터페이스에 테스트 케이스가 없습니다. 🏠 단계별 진행 → 자동 만들기로 케이스를 먼저 만드세요.")
+                return
+        elif sheet == DB.SHEET_DEFECTS:
+            ids = sorted({str(r.get("TC ID")) for r in rows if r.get("TC ID")})
+            if not ids:
+                messagebox.showinfo("실행", "고른 결함에 연결된 케이스(TC ID)가 없습니다.")
+                return
+        elif sheet in (DB.SHEET_PERF, DB.SHEET_DR):
+            ids = [str(r.get("시나리오 ID")) for r in rows if r.get("시나리오 ID")]
+            cmd = "performance" if sheet == DB.SHEET_PERF else "failover"
+            if cmd == "performance":
+                ans = messagebox.askyesnocancel("성능 시나리오 실행", f"{', '.join(ids)}\n\n"
+                                                "예 = 빠른 점검 (설계 시간의 1%만, 몇십 초)\n아니요 = 실제 측정 (설계 시간 그대로, 오래 걸림)")
+                if ans is None:
+                    return
+                if ans:
+                    extra += ["--scale", "0.01"]
+            elif not messagebox.askyesno("장애·복구 시나리오 실행", f"{', '.join(ids)}\n\n실제로 장애를 일으킵니다 (시나리오마다 약 1분). 실행할까요?"):
+                return
+        else:
+            return
+        keep = list(sel)
+
+        def after(code):
+            if self.v_sheet.get() == sheet:
+                self.data_load(keep_scroll=True)
+                have = set(self.grid_data.tree.get_children())
+                pick = [str(r) for r in keep if str(r) in have]
+                if pick:
+                    self.grid_data.tree.selection_set(pick)
+                    self.grid_data.tree.see(pick[0])
+            if sheet in (DB.SHEET_CASES, DB.SHEET_IFS, DB.SHEET_DEFECTS):
+                rs = [r for r in self.db.rows(DB.SHEET_CASES, group=grp)[1] if str(r.get("TC ID")) in set(ids)]
+                ok = sum(1 for r in rs if r.get("수행 결과") == "성공")
+                bad = sum(1 for r in rs if r.get("수행 결과") == "실패")
+                self.log("GUI", f"바로 실행 결과: 케이스 {len(rs)}건 중 성공 {ok}, 실패 {bad}" + (" (실패는 결함 화면에 자동 등록)" if bad else ""))
+        what = f"{len(ids)}건 ({', '.join(ids[:5])}{' 외' if len(ids) > 5 else ''})"
+        self.log("GUI", f"테스트 데이터 화면에서 바로 실행: {JOB_NAMES.get(cmd, cmd)} {what}")
+        self.run_job(cmd, ["--only", ",".join(ids)] + extra, on_done=after)
 
     def data_assign_server(self):
         """인터페이스 목록에서 고른 줄들의 '대상 서버'를 한꺼번에 바꾼다."""
@@ -1700,7 +1768,7 @@ class App(tk.Tk):
         req = [f for f in layout if not f.get("response") and f["name"] != code_f]
         sample = prefill if prefill is not None else self._case_sample(if_id)
         name = next((r.get("인터페이스명") for r in self.db.rows(DB.SHEET_IFS)[1] if r.get("인터페이스 ID") == if_id), "") or ""
-        where = conf.get("url") if proto == "http" else f"{conf.get('host')}:{conf.get('port')}"
+        where = f"{str(conf.get('method') or 'POST').upper()} {conf.get('url')}" if proto == "http" else f"{conf.get('host')}:{conf.get('port')}"
         if conf.get("_server"):
             where += f" (대상 서버: {conf['_server']})"
         common = self._common_fields(pf)
@@ -1915,7 +1983,12 @@ class App(tk.Tk):
     def _sent_text(self, fields, layout):
         """보낸 본문을 요청 형식 그대로 (한 줄, 600자까지)."""
         try:
-            if self.cur["req_fmt"] == "json":
+            m = str(self.cur["conf"].get("method") or "POST").upper()
+            if self.cur["proto"] == "http" and m in ("GET", "DELETE", "HEAD"):
+                from metatest.transport import HttpClient
+                from urllib.parse import unquote
+                t = f"{m} " + unquote(HttpClient(self.cur["conf"], self.cur["cfg"].get("layouts", {})).query_url(fields))
+            elif self.cur["req_fmt"] == "json":
                 t = json.dumps(fields, ensure_ascii=False)
             else:
                 enc = self.cur["conf"].get("encoding", "euc-kr")
@@ -2072,7 +2145,7 @@ class App(tk.Tk):
                         labels.setdefault(sf["name"], sf.get("label", sf["name"]))
             lines = [(f"=== {time.strftime('%H:%M:%S')} {if_id}  거래번호 {tid}" + ("  [형식 오류 테스트: 잘못된 전문을 일부러 보냄]" if malformed else "")
                       + "\n", "h"),
-                     (f"보냄 ({MF.label(self.cur['req_fmt'])}): {self._sent_text(fields, layout)}\n", None),
+                     (f"보냄 ({'쿼리' if str(self.cur['conf'].get('method') or 'POST').upper() in ('GET', 'DELETE', 'HEAD') and self.cur['proto'] == 'http' else MF.label(self.cur['req_fmt'])}): {self._sent_text(fields, layout)}\n", None),
                      (f"결과: {res.status}  {res.elapsed_ms:.0f}ms  {res.detail}\n", None)]
             shown = dict(res.fields)
             if self.cur["res_fmt"] == "fixed":         # 숫자 칸의 앞 0(채움)은 빼고 보여 줌

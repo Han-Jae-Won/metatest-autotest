@@ -12,7 +12,7 @@ class Result:
     __slots__ = ("status", "fields", "elapsed_ms", "detail", "sent_at", "expect")
 
     def __init__(self, status, fields=None, elapsed_ms=0.0, detail="", sent_at=0.0):
-        self.status = status          # OK | TIMEOUT | CONN_ERROR | BUILD_ERROR(전문 못 만듦) | PARSE_ERROR(응답 형식 다름)
+        self.status = status          # OK | TIMEOUT | CONN_ERROR | BUILD_ERROR(전문 못 만듦) | PARSE_ERROR(응답 형식 다름) | HTTP_404 등
         self.fields = fields or {}
         self.elapsed_ms = elapsed_ms
         self.detail = detail
@@ -108,11 +108,14 @@ class TcpClient:
 
 
 class HttpClient:
-    """요청 필드를 JSON으로 POST하고 응답 JSON을 필드로 받는다."""
+    """요청 필드를 요청 형식(JSON·XML·전문)으로 보내고 응답을 필드로 받는다.
+    method: POST(기본)·PUT·PATCH = 본문으로, GET·DELETE = 쿼리 문자열(?a=1&b=2)로. 반복 행은 JSON 글로 넣는다.
+    HTTP 오류 상태(404, 405, 500…)는 결과 코드 HTTP_404 처럼 돌려준다."""
 
     def __init__(self, conf, layouts=None):
         layouts = layouts or {}
         self.url = conf["url"]
+        self.method = str(conf.get("method") or "POST").upper()
         self.timeout = float(conf.get("timeout_sec", 5))
         self.enc = conf.get("encoding", "euc-kr")
         self.req_fmt = MF.norm(conf.get("request_format"), "json")
@@ -129,14 +132,35 @@ class HttpClient:
     async def close(self):
         pass
 
-    def _post(self, body):
-        req = urllib.request.Request(self.url, body, self.headers, method="POST")
+    @property
+    def query_style(self):
+        return self.method in ("GET", "DELETE", "HEAD")
+
+    def query_url(self, fields):
+        import json as _j
+        from urllib.parse import urlencode
+        q = {k: (_j.dumps(v, ensure_ascii=False) if isinstance(v, (list, dict)) else ("" if v is None else str(v)))
+             for k, v in (L.fill_counts(self.req_layout, fields) if self.req_layout else fields).items()
+             if not str(k).startswith("_")}
+        return self.url + ("&" if "?" in self.url else "?") + urlencode(q)
+
+    def _post(self, body, url=None):
+        hdr = dict(self.headers)
+        if body is None:
+            hdr.pop("Content-Type", None)
+        req = urllib.request.Request(url or self.url, body, hdr, method=self.method)
         with urllib.request.urlopen(req, timeout=self.timeout) as r:
             return r.read()
 
     async def send(self, fields, raw_body=None, gate=None):
+        url = None
         try:
-            body = raw_body if raw_body is not None else MF.encode(fields, self.req_fmt, self.req_layout, self.enc, self.root)
+            if raw_body is not None:
+                body = raw_body
+            elif self.query_style:
+                body, url = None, self.query_url(fields)
+            else:
+                body = MF.encode(fields, self.req_fmt, self.req_layout, self.enc, self.root)
         except L.LayoutError as e:
             return Result("BUILD_ERROR", detail=str(e), sent_at=time.time())
         if gate is not None:
@@ -144,7 +168,7 @@ class HttpClient:
         sent_at = time.time()
         t0 = time.perf_counter()
         try:
-            data = await asyncio.to_thread(self._post, body)
+            data = await asyncio.to_thread(self._post, body, url)
             el = (time.perf_counter() - t0) * 1000
             try:
                 res = MF.decode(data, self.res_fmt, self.res_layout, self.enc)
@@ -152,6 +176,13 @@ class HttpClient:
                 return Result("PARSE_ERROR", elapsed_ms=el, sent_at=sent_at,
                               detail=f"응답을 {MF.label(self.res_fmt)} 형식으로 읽지 못함: {e} | 받은 내용: {data[:200]!r}")
             return Result("OK", res, el, sent_at=sent_at)
+        except urllib.error.HTTPError as e:            # 서버가 HTTP 오류 상태로 답함 (경로 없음 404, 방식 틀림 405 …)
+            el = (time.perf_counter() - t0) * 1000
+            try:
+                txt = e.read()[:300].decode("utf-8", "replace")
+            except Exception:
+                txt = ""
+            return Result(f"HTTP_{e.code}", elapsed_ms=el, sent_at=sent_at, detail=f"HTTP {e.code} {e.reason} ({self.method} {url or self.url}) {txt}")
         except (TimeoutError, urllib.error.URLError) as e:
             st = "TIMEOUT" if "timed out" in str(e) else "CONN_ERROR"
             return Result(st, elapsed_ms=(time.perf_counter() - t0) * 1000, detail=str(e), sent_at=sent_at)
