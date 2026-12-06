@@ -10,3 +10,6 @@ sample-server/data/
 sample-server/logs/
 gui_settings.json
 loadtest/
+metatest.db*
+metatest_백업_*.db
+*_백업_*.db

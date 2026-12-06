@@ -12,6 +12,11 @@
   python -m metatest export-csv -x 테스트.xlsx --csv-dir csv폴더       (DRM 대응) 엑셀 → 시트별 CSV
   python -m metatest import-csv -x 테스트.xlsx --csv-dir csv폴더       (DRM 대응) CSV 결과 → 엑셀
 
+테스트 DB (권장): -x 자리에 .db 파일을 주면 엑셀 대신 DB(SQLite)에서 읽고 결과도 DB에 쓴다.
+  python -m metatest db-import -x 테스트.xlsx --db metatest.db       엑셀 → DB 가져오기 (--merge: 기존 행 유지, 같은 ID만 갱신)
+  python -m metatest db-export --db metatest.db -o 내보내기.xlsx       DB → 엑셀 내보내기
+  python -m metatest functional -c config.yaml -x metatest.db --server "샘플 서버 (도커)"   등록된 서버로 대상 변경
+
 DRM: -x에 CSV 폴더를 주면 CSV로 처리하고, --excel-com을 주면 Windows의 Excel로 직접 열어 처리한다.
 
 결과는 같은 엑셀 파일에 채워지고(실행 전 백업 생성), results 폴더에 실행 보고서(.md)와 상세 기록(.json)이 남는다.
@@ -30,9 +35,13 @@ from .excel_io import Book
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="metatest", description="메타시스템 인터페이스 자동 테스트 툴")
     ap.add_argument("command", choices=["simulate", "generate", "functional", "performance", "failover", "all",
-                                                "burst", "export-load", "export-csv", "import-csv"])
+                                                "burst", "export-load", "export-csv", "import-csv",
+                                                "db-import", "db-export"])
     ap.add_argument("-c", "--config", help="설정 파일 (.yaml/.json)")
-    ap.add_argument("-x", "--excel", help="테스트 엑셀 파일 (Claude 시트에서 내려받은 .xlsx)")
+    ap.add_argument("-x", "--excel", help="테스트 문서: 엑셀(.xlsx), CSV 폴더, 또는 테스트 DB(.db)")
+    ap.add_argument("--db", help="테스트 DB 파일 (.db). -x 대신 써도 된다")
+    ap.add_argument("--server", help="테스트 DB에 등록된 서버 이름 (설정 파일의 127.0.0.1·기본 포트를 이 서버 값으로 바꿈)")
+    ap.add_argument("--merge", action="store_true", help="db-import: 기존 행을 지우지 않고 같은 ID만 갱신")
     ap.add_argument("-o", "--out", help="결과를 다른 파일에 저장 (기본: 입력 파일에 덮어쓰고 백업 생성)")
     ap.add_argument("--only", help="수행할 ID만 (쉼표 구분, 예: TC-FEP-001,PT-03)")
     ap.add_argument("--pending", action="store_true", help="2단계: 성공 처리된 케이스는 건너뜀")
@@ -50,6 +59,26 @@ def main(argv=None):
     ap.add_argument("--modes", default="동기", help="export-load: 포함할 연동 방식 (쉼표, 예: 동기,비동기)")
     a = ap.parse_args(argv)
 
+    if a.db and not a.excel:
+        a.excel = a.db
+    if a.command in ("db-import", "db-export"):
+        from .db import TestDB
+        dbp = a.db or "metatest.db"
+        db = TestDB(dbp)
+        try:
+            if a.command == "db-import":
+                if not a.excel or a.excel == dbp:
+                    ap.error("-x 가져올 엑셀 파일이 필요합니다")
+                db.backup() if db.count("테스트케이스") else None
+                n = db.import_excel(a.excel, replace=not a.merge)
+                print(f"DB 저장: {dbp} ({', '.join(f'{k} {v}행' for k, v in n.items())})")
+            else:
+                out = a.out or os.path.splitext(dbp)[0] + "_내보내기.xlsx"
+                db.export_excel(out)
+                print(f"엑셀 저장: {out}")
+        finally:
+            db.close()
+        return 0
     if a.command in ("export-csv", "import-csv"):
         from .excel_io import export_csv, import_csv
         if not (a.excel and a.csv_dir):
@@ -64,6 +93,17 @@ def main(argv=None):
     if not a.config:
         ap.error("-c/--config 설정 파일이 필요합니다")
     cfg = load_config(a.config)
+    if a.server:
+        from .db import TestDB, apply_server, is_db_path
+        if not is_db_path(a.excel):
+            ap.error("--server는 테스트 DB(-x 또는 --db에 .db)와 함께 써야 합니다")
+        db = TestDB(a.excel)
+        srv = db.server(a.server)
+        db.close()
+        if not srv:
+            ap.error(f"테스트 DB에 '{a.server}' 서버가 없습니다")
+        apply_server(cfg, srv)
+        print(f"대상 서버: {a.server} ({srv.get('호스트')})")
 
     if a.command == "burst":
         from .burst import fire
@@ -84,8 +124,9 @@ def main(argv=None):
         ap.error("-x/--excel 엑셀 파일이 필요합니다")
 
     from .backends import DrmError
+    from .db import DbBook, is_db_path
     try:
-        book = Book(a.excel, com=a.excel_com)
+        book = DbBook(a.excel) if is_db_path(a.excel) else Book(a.excel, com=a.excel_com)
     except DrmError as e:
         print(e, file=sys.stderr)
         return 2
@@ -121,8 +162,23 @@ def run_steps(a, cfg, book):
             report["steps"][step] = failover.run(cfg, book, only)
         book.save(a.out)   # 단계마다 저장해 중간에 멈춰도 결과가 남게 한다
     out = a.out or a.excel
-    print(f"엑셀 저장: {out}")
-    write_report(report, a.results_dir)
+    print(("DB 저장: " if getattr(book, "kind", "") == "db" else "엑셀 저장: ") + str(out))
+    path = write_report(report, a.results_dir)
+    if getattr(book, "kind", "") == "db":
+        db = book.db
+        summ = {}
+        st = report["steps"]
+        if "functional" in st:
+            summ["기능"] = st["functional"]["stats"]
+        if "performance" in st:
+            summ["성능"] = [{"id": p["id"], "tps": round(p["tps"], 1)} for p in st["performance"]]
+        if "failover" in st:
+            summ["장애복구"] = [{"id": p["id"], "대사": p["match"]} for p in st["failover"]]
+        if "generate" in st:
+            summ["생성"] = st["generate"]["added"]
+        rid = db.add_run(a.command, cfg.get("_server"), report["started"].replace("T", " "))
+        fails = summ.get("기능", {}).get("실패", 0) + sum(1 for p in summ.get("장애복구", []) if p["대사"] == "불일치")
+        db.finish_run(rid, "실패 있음" if fails else "완료", summ, path)
     return 0
 
 
@@ -131,7 +187,7 @@ def write_report(rep, d):
     stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     with open(os.path.join(d, f"run_{stamp}.json"), "w", encoding="utf-8") as f:
         json.dump(rep, f, ensure_ascii=False, indent=1, default=str)
-    lines = [f"# 자동 테스트 실행 보고서 ({rep['started']})", "", f"- 엑셀: {rep['excel']}", ""]
+    lines = [f"# 자동 테스트 실행 보고서 ({rep['started']})", "", f"- 테스트 문서: {rep['excel']}", ""]
     s = rep["steps"]
     if "generate" in s:
         lines += [f"## 케이스 자동 생성", "", f"추가된 케이스 {s['generate']['added']}건", ""]
@@ -156,6 +212,7 @@ def write_report(rep, d):
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
     print(f"보고서: {path}")
+    return path
 
 
 if __name__ == "__main__":

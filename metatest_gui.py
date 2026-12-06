@@ -1,21 +1,21 @@
 """metatest 테스트 통제 GUI.
 
-서버 기동·중지(로컬 jar / 도커 / 파이썬 모의 서버), 장애·결함 주입, 툴 명령 실행, 단건 전문 송신,
-결과 보고서·전문 로그·원장 조회, 도움말과 도움말 챗봇을 한 창에서 한다.
+테스트 데이터는 테스트 DB(SQLite 파일 metatest.db)에 두고, 엑셀은 가져오기·내보내기로만 쓴다.
+왼쪽 메뉴: 단계별 진행(마법사) / 테스트 데이터(표 보기·편집) / 서버 / 1건 보내 보기 / 결과·로그 / 도움말·챗봇.
+아래 상태 표시줄에 대상 서버·실행 중인 작업·테스트 현황·열린 결함이 항상 보인다.
 
 실행:  python metatest_gui.py      (Windows: gui.bat 더블클릭)
-필요:  파이썬 3.10+ (tkinter 포함, Windows 기본 설치에 들어 있음), openpyxl, PyYAML
-선택:  pip install anthropic  → 챗봇이 Claude로 답한다 (ant auth login 또는 ANTHROPIC_API_KEY 필요). 없으면 도움말 검색으로 답한다.
+필요:  파이썬 3.10+ (tkinter 포함), openpyxl, PyYAML
+선택:  pip install anthropic  → 챗봇이 Claude로 답한다 (ant auth login 또는 ANTHROPIC_API_KEY 필요)
 """
 import asyncio
+import datetime as dt
 import glob
 import json
 import os
 import queue
 import re
 import shutil
-import socket
-import subprocess
 import sys
 import tempfile
 import threading
@@ -30,348 +30,154 @@ from tkinter.scrolledtext import ScrolledText
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 from metatest import helpdocs  # noqa: E402
+from metatest import db as DB  # noqa: E402
+from metatest.gui_common import (COLORS, FRIENDLY, SHEET_HELP, Grid, Proc, RowDialog, State, admin_send,  # noqa: E402
+                                 ai_available, chatbot_system, offline_answer, port_open, row_tag, search_help, tip)
 
 SERVER_DIR = ROOT / "sample-server"
 JAR = SERVER_DIR / "target" / "sample-fep-server.jar"
 SETTINGS = ROOT / "gui_settings.json"
+DEFAULT_DB = ROOT / "metatest.db"
+SAMPLE_XLSX = ROOT / "samples" / "예시_테스트.xlsx"
 WIN = os.name == "nt"
 DEFAULT_MODEL = "claude-opus-5-5"
 
-MODES = ["샘플 서버 (로컬 jar)", "샘플 서버 (도커)", "파이썬 모의 서버"]
-ENDPOINTS = [  # (표시 이름, 포트, 관리 포트 여부, 설명)
-    ("FEP 전문", 9100, False, "테스트 전문을 받는 곳"),
-    ("FEP 관리", 9101, True, "장애 주입 명령을 받는 곳"),
-    ("EAI·조회 HTTP", 9102, False, "EAI(JSON) 거래, 원장 조회"),
-    ("가상 기관", 9200, False, "FEP가 전문을 넘기는 상대 (샘플 서버만)"),
-    ("기관 관리", 9201, True, "기관 쪽 장애 주입 (샘플 서버만)"),
+PORT_ROLES = [  # (서버 표의 열, 표시 이름, 관리 포트 여부, 설명)
+    ("FEP 포트", "FEP 전문", False, "테스트 전문을 받는 곳"),
+    ("관리 포트", "FEP 관리", True, "장애 주입 명령을 받는 곳"),
+    ("HTTP 포트", "EAI·조회", False, "EAI(JSON) 거래, 원장 조회"),
+    ("기관 포트", "가상 기관", False, "FEP가 전문을 넘기는 상대"),
+    ("기관 관리 포트", "기관 관리", True, "기관 쪽 장애 주입"),
 ]
 FEP_CMDS = ["NORMAL", "DOWN", "UP", "BLACKHOLE", "DROPREPLY", "BUGDUP", "RACEDUP", "STATUS"]
 INST_CMDS = ["NORMAL", "DOWN", "UP", "BLACKHOLE", "DROPREPLY", "STATUS"]
 CMD_HELP = {
-    "NORMAL": "정상으로 되돌림 (연습 후 꼭 누르기)", "DOWN": "포트 닫기 = 회선 단절", "UP": "포트 다시 열기",
-    "BLACKHOLE": "받기만 하고 응답 안 함 = 프로세스 멈춤", "DROPREPLY": "처리 후 응답 직전 연결 끊기",
+    "NORMAL": "정상으로 되돌림 (연습 후 꼭 누르기)", "DOWN": "포트 닫기 = 회선 끊김", "UP": "포트 다시 열기",
+    "BLACKHOLE": "받기만 하고 응답 안 함 = 멈춤", "DROPREPLY": "처리 후 응답 직전 연결 끊기",
     "BUGDUP": "결함 흉내: 원장에 2번 기록", "RACEDUP": "결함 흉내: 중복 체크에 틈", "STATUS": "현재 상태 확인",
 }
-COLORS = {"primary": "#1565c0", "primary_d": "#0d47a1", "good": "#2e7d32", "good_d": "#1b5e20", "bad": "#c62828",
-          "bad_d": "#8e0000", "warn": "#ef6c00", "muted": "#757575", "banner": "#e3f2fd", "ink": "#263238",
-          "tip": "#fffde7", "off": "#9e9e9e"}
+JOB_NAMES = {"generate": "케이스 자동 만들기", "functional": "기능 테스트", "performance": "성능 테스트", "failover": "장애·복구 테스트",
+             "all": "전체 테스트", "burst": "동시 발사", "export-load": "부하 스크립트 만들기"}
+PAGES = [("wizard", "🏠  단계별 진행"), ("data", "📋  테스트 데이터"), ("server", "🖥  서버"), ("single", "✉  1건 보내 보기"),
+         ("results", "📊  결과·로그"), ("help", "❓  도움말·챗봇")]
 
 
-def child_env():
-    env = dict(os.environ)
-    env["PYTHONIOENCODING"] = "utf-8"
-    env["PYTHONUTF8"] = "1"
-    return env
-
-
-def port_open(host, port, timeout=0.5):
-    try:
-        with socket.create_connection((host, port), timeout):
-            return True
-    except OSError:
-        return False
-
-
-def admin_send(host, port, command, timeout=5):
-    with socket.create_connection((host, port), timeout) as s:
-        s.sendall((command + "\n").encode())
-        s.settimeout(timeout)
-        data = b""
-        while not data.endswith(b"\n"):
-            chunk = s.recv(4096)
-            if not chunk:
-                break
-            data += chunk
-    return data.decode("utf-8", "replace").strip()
-
-
-class Proc:
-    """서브프로세스 하나. 출력은 줄 단위로 큐에 넣는다."""
-
-    def __init__(self, name, args, cwd, out_q, on_exit=None):
-        self.name, self.out_q, self.on_exit = name, out_q, on_exit
-        flags = subprocess.CREATE_NEW_PROCESS_GROUP if WIN else 0
-        self.p = subprocess.Popen(args, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                  stdin=subprocess.DEVNULL, env=child_env(), creationflags=flags)
-        threading.Thread(target=self._pump, daemon=True).start()
-
-    def _pump(self):
-        for raw in iter(self.p.stdout.readline, b""):
-            self.out_q.put((self.name, raw.decode("utf-8", "replace").rstrip()))
-        code = self.p.wait()
-        self.out_q.put((self.name, f"--- 종료 (코드 {code}) ---"))
-        if self.on_exit:
-            self.on_exit(self, code)
-
-    def alive(self):
-        return self.p.poll() is None
-
-    def stop(self):
-        if self.alive():
-            self.p.terminate()
-            try:
-                self.p.wait(10)
-            except subprocess.TimeoutExpired:
-                self.p.kill()
-
-
-class Tip:
-    """마우스를 올리면 설명 말풍선을 띄운다."""
-
-    def __init__(self, widget, text):
-        self.w, self.text, self.win, self.job = widget, text, None, None
-        widget.bind("<Enter>", self._sched, add="+")
-        widget.bind("<Leave>", self._hide, add="+")
-        widget.bind("<ButtonPress>", self._hide, add="+")
-
-    def _sched(self, _):
-        self.job = self.w.after(450, self._show)
-
-    def _show(self):
-        if self.win:
-            return
-        x, y = self.w.winfo_rootx() + 12, self.w.winfo_rooty() + self.w.winfo_height() + 4
-        self.win = tk.Toplevel(self.w)
-        self.win.wm_overrideredirect(True)
-        self.win.wm_geometry(f"+{x}+{y}")
-        tk.Label(self.win, text=self.text, justify=tk.LEFT, bg=COLORS["tip"], relief=tk.SOLID, bd=1,
-                 wraplength=420, padx=8, pady=6).pack()
-
-    def _hide(self, _=None):
-        if self.job:
-            self.w.after_cancel(self.job)
-            self.job = None
-        if self.win:
-            self.win.destroy()
-            self.win = None
-
-
-# ---------------------------------------------------------------------- 도움말 검색 (챗봇 오프라인 모드)
-_STOP = ("은", "는", "이", "가", "을", "를", "에", "에서", "의", "로", "으로", "와", "과", "도", "좀", "뭐야", "뭐예요", "뭔가요",
-         "무엇", "어떻게", "알려줘", "알려주세요", "해줘", "하나요", "인가요", "나와", "나왔어", "돼", "되나요", "왜", "요")
-
-
-def _words(text):
-    out = []
-    for w in re.findall(r"[0-9A-Za-z_\-%]+|[가-힣]+", text):
-        if w in _STOP:
-            continue
-        for suf in sorted(_STOP, key=len, reverse=True):
-            if len(w) > len(suf) + 1 and w.endswith(suf):
-                w = w[: -len(suf)]
-                break
-        if len(w) >= 2 or w.isdigit():
-            out.append(w.lower())
-    return out
-
-
-def _bigrams(text):
-    t = re.sub(r"\s+", "", text.lower())
-    return {t[i:i + 2] for i in range(len(t) - 1)}
-
-
-def search_help(query, n=3):
-    qw = _words(query)
-    qb = _bigrams(query)
-    scored = []
-    for tid, title, kw, body in helpdocs.TOPICS:
-        low_kw, low_title, low_body = kw.lower(), title.lower(), body.lower()
-        s = 0.0
-        for w in qw:
-            if w in low_kw:
-                s += 3
-            if w in low_title:
-                s += 2
-            s += min(low_body.count(w), 4) * 0.7
-        s += 0.15 * len(qb & _bigrams(kw + title))
-        scored.append((s, tid, title, body))
-    scored.sort(key=lambda x: -x[0])
-    return [x for x in scored[:n] if x[0] > 0.5], qw
-
-
-def offline_answer(query):
-    hits, qw = search_help(query)
-    if not hits:
-        return ("도움말에서 맞는 내용을 찾지 못했습니다. 다른 말로 물어보거나 '? 도움말' 탭의 목록을 봐 주세요.\n"
-                "예) '대사', '타임아웃', '포트 닫힘', '불명', '동시 발사'")
-    terms = next(b for t, _, _, b in helpdocs.TOPICS if t == "terms")
-    defs = [ln for ln in terms.splitlines() if ln.startswith("- ") and any(w in ln.split(":", 1)[0].lower() for w in qw)]
-    if defs and re.search(r"뭐|무엇|뜻|의미|란\b|이란", query):
-        rest = [h[2] for h in hits if h[1] != "terms"]
-        return ("[용어 사전]\n" + "\n".join(defs[:3]) + ("\n\n관련 항목: " + ", ".join(rest) if rest else ""))
-    _, tid, title, body = hits[0]
-    lines = body.strip().splitlines()
-    picked = [ln for ln in lines if any(w in ln.lower() for w in qw)]
-    if not picked or len(picked) > 14:
-        picked = lines[:14]
-    ans = f"[{title}]\n" + "\n".join(picked)
-    if len(lines) > len(picked):
-        ans += f"\n\n→ 전체 내용은 '? 도움말' 탭의 '{title}'에 있습니다."
-    if len(hits) > 1:
-        ans += "\n관련 항목: " + ", ".join(h[2] for h in hits[1:])
-    return ans
-
-
-def chatbot_system():
-    parts = [
-        "너는 카드사 대내외 인터페이스(FEP·EAI) 테스트 도구 'metatest'의 도움말 챗봇이다.",
-        "사용자는 QA를 처음 하는 사람이다. 한국어로, 쉬운 말로, 짧게(보통 10줄 이내) 답한다. 전문 용어는 처음 나올 때 풀어 쓴다.",
-        "아래 도움말과 README를 근거로 답하고, 화면에서 어느 탭의 어느 버튼을 누르면 되는지 구체적으로 알려 준다.",
-        "근거에 없는 내용은 일반적인 카드사 FEP·EAI 테스트 관행으로 답하되 '일반적인 경우'라고 밝힌다. 모르면 모른다고 한다.",
-        "샘플 서버의 응답코드·규칙은 가정값이므로 실제 프로젝트에서는 기관 규격을 따르라고 필요할 때 덧붙인다.",
-        "", "# 도움말", helpdocs.all_text(),
-    ]
-    for p in (ROOT / "README.md", SERVER_DIR / "README.md"):
-        try:
-            parts += ["", f"# {p.relative_to(ROOT)}", p.read_text(encoding="utf-8")]
-        except OSError:
-            pass
-    return "\n".join(parts)
-
-
-def ai_available():
-    try:
-        import anthropic  # noqa: F401
-    except ImportError:
-        return False, "anthropic 패키지 없음 (pip install anthropic)"
-    if os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"):
-        return True, "API 키 사용"
-    home = Path.home()
-    for p in (home / ".config" / "anthropic", Path(os.environ.get("APPDATA", str(home))) / "anthropic"):
-        if p.exists():
-            return True, "ant auth login 프로필 사용"
-    return False, "인증 정보 없음 (ant auth login 또는 ANTHROPIC_API_KEY)"
-
-
-# ---------------------------------------------------------------------- 엑셀에서 인터페이스·예시값 읽기
-def read_excel_hints(path):
-    """{'ids': [(id, 이름)], 'samples': {id: {필드: 값}}}. 읽지 못하면 빈 값."""
-    out = {"ids": [], "samples": {}}
-    try:
-        import openpyxl
-        wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
-    except Exception:
-        return out
-
-    def table(name, key):
-        if name not in wb.sheetnames:
-            return []
-        rows = list(wb[name].iter_rows(values_only=True))
-        for i, r in enumerate(rows[:40]):
-            hdr = [str(c).strip() if c is not None else "" for c in (r or ())]
-            if key in hdr:
-                return [dict(zip(hdr, rr)) for rr in rows[i + 1:]]
-        return []
-    try:
-        for r in table("인터페이스목록", "인터페이스 ID"):
-            iid = str(r.get("인터페이스 ID") or "").strip()
-            if iid and not iid.startswith("["):
-                out["ids"].append((iid, str(r.get("인터페이스명") or "")))
-        for r in table("테스트케이스", "TC ID"):
-            iid, req = str(r.get("인터페이스 ID") or "").strip(), r.get("요청 데이터")
-            if not iid or not req:
-                continue
-            try:
-                d = json.loads(str(req))
-            except ValueError:
-                continue
-            if not isinstance(d, dict) or "_mode" in d or "test_flag" in d:
-                continue
-            if iid not in out["samples"] or str(r.get("시나리오 유형", "")) == "정상":
-                out["samples"][iid] = {k: v for k, v in d.items() if not k.startswith("_")}
-    finally:
-        wb.close()
-    return out
-
-
-# ====================================================================== 메인 창
 class App(tk.Tk):
-    def __init__(self):
+    def __init__(self, db_path=None):
         super().__init__()
-        self.title("metatest 테스트 통제 – FEP·EAI 인터페이스 테스트")
-        self.geometry("1260x880")
-        self.minsize(1040, 720)
+        self.title("metatest – 인터페이스 테스트 도우미")
+        self.geometry("1320x900")
+        self.minsize(1100, 720)
         self._setup_style()
-        self.out_q = queue.Queue()
-        self.ui_q = queue.Queue()
-        self.servers = {}
-        self.test_proc = None
-        self.last_txn = None
-        self.cur = None
-        self.excel_hints = {"ids": [], "samples": {}}
-        self.form_vars, self.form_meta = {}, []
-        self.chat_hist = []
+        self.out_q, self.ui_q = queue.Queue(), queue.Queue()
+        self.servers_running, self.job, self.job_t0 = {}, None, None
+        self.last_txn, self.cur, self.chat_hist = None, None, []
+        self.form_vars, self.form_meta, self.adv = {}, [], []
         self.s = self._load_settings()
-
-        self.v_cfg = tk.StringVar(value=self.s.get("config", str(ROOT / "config.sample-server.yaml")))
-        self.v_xlsx = tk.StringVar(value=self.s.get("excel", str(ROOT / "samples" / "예시_테스트.xlsx")))
-        self.v_mode = tk.StringVar(value=self.s.get("mode", MODES[0]))
-        self.v_host = tk.StringVar(value=self.s.get("host", "127.0.0.1"))
-        self.v_txn = tk.StringVar()
         self.v_model = tk.StringVar(value=self.s.get("model") or DEFAULT_MODEL)
+        self.v_txn = tk.StringVar()
+        self.st = State(mode=self.s.get("mode_level", "초보"), job=None, ready="확인 중", ports={}, summary={}, last_run=None)
 
-        self.host, self.mode = self.v_host.get(), self.v_mode.get()   # 상태 확인 스레드용 사본 (tk 변수는 메인 스레드에서만)
-        self.v_host.trace_add("write", lambda *_: setattr(self, "host", self.v_host.get()))
-        self.v_mode.trace_add("write", lambda *_: setattr(self, "mode", self.v_mode.get()))
+        self.db = None
+        self._open_db(db_path or self.s.get("db") or str(DEFAULT_DB), first=True)
+        srv_name = self.s.get("server")
+        self.st.set("server", self.db.server(srv_name) or (self.db.servers() or [None])[0])
+        self._srv_snapshot = dict(self.st.get("server") or {})
 
-        self._build_top()
-        pw = ttk.PanedWindow(self, orient=tk.VERTICAL)
-        pw.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
-        self.nb = ttk.Notebook(pw)
-        pw.add(self.nb, weight=4)
-        self._tab_server()
-        self._tab_fault()
-        self._tab_test()
-        self._tab_single()
-        self._tab_results()
-        self._tab_help()
-        self._tab_chat()
-        self._build_console(pw)
-        self.tab_index = {name: i for i, name in enumerate(["server", "fault", "test", "single", "results", "help", "chat"])}
+        self._build_header()
+        self._build_statusbar()
+        body = ttk.PanedWindow(self, orient=tk.VERTICAL)
+        body.pack(fill=tk.BOTH, expand=True)
+        main = ttk.Frame(body)
+        body.add(main, weight=5)
+        self._build_sidebar(main)
+        self.content = ttk.Frame(main, padding=(14, 10, 14, 6))
+        self.content.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.pages = {}
+        for key, _ in PAGES:
+            f = ttk.Frame(self.content)
+            self.pages[key] = f
+        self._page_wizard(self.pages["wizard"])
+        self._page_data(self.pages["data"])
+        self._page_server(self.pages["server"])
+        self._page_single(self.pages["single"])
+        self._page_results(self.pages["results"])
+        self._page_help(self.pages["help"])
+        self.console_box = ttk.Frame(body)
+        self._build_console(self.console_box)
+        self.body = body
+        self._sb_server()
+        self._sb_job()
 
+        self.st.on("mode", lambda k, v: (self._apply_mode(), self._single_reload(), self._wiz_refresh(rebuild=True)))
+        self.st.on(["summary", "ready", "job", "last_run", "server", "ports"], lambda k, v: self._wiz_refresh())
+        self.st.on("server", lambda k, v: self._on_server_changed())
+        self._apply_mode()
+        self.show_page(self.s.get("page", "wizard"))
+        self.refresh_summary()
         self.after(100, self._drain)
-        self.after(300, self._reload_excel_hints)
+        self.after(1000, self._tick)
         threading.Thread(target=self._status_loop, daemon=True).start()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
-    # ------------------------------------------------------------------ 모양
+    # ================================================================== 모양
     def _setup_style(self):
         fams = set(tkfont.families(self))
-        fam = next((f for f in ("맑은 고딕", "Malgun Gothic", "NanumGothic", "Noto Sans CJK KR", "Noto Sans KR") if f in fams),
-                   tkfont.nametofont("TkDefaultFont").actual("family"))
-        self.fam = fam
+        self.fam = next((f for f in ("맑은 고딕", "Malgun Gothic", "NanumGothic", "Noto Sans CJK KR", "Noto Sans KR") if f in fams),
+                        tkfont.nametofont("TkDefaultFont").actual("family"))
         self.mono = next((f for f in ("D2Coding", "Consolas", "NanumGothicCoding", "DejaVu Sans Mono") if f in fams), "Courier")
+        fam = self.fam
         for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont"):
             tkfont.nametofont(name).configure(family=fam, size=11)
         st = ttk.Style(self)
         st.theme_use("clam")
         st.configure(".", font=(fam, 11))
         st.configure("TButton", padding=(10, 5))
-        st.configure("TNotebook.Tab", padding=(16, 7), font=(fam, 11, "bold"))
-        st.map("TNotebook.Tab", background=[("selected", COLORS["banner"])], foreground=[("selected", COLORS["primary_d"])])
+        st.configure("Treeview", rowheight=26, font=(fam, 10))
+        st.configure("Treeview.Heading", font=(fam, 10, "bold"), background="#cfd8dc")
+        st.configure("TNotebook.Tab", padding=(14, 6), font=(fam, 11, "bold"))
         for nm, c, d in (("Primary", "primary", "primary_d"), ("Good", "good", "good_d"), ("Danger", "bad", "bad_d")):
             st.configure(f"{nm}.TButton", background=COLORS[c], foreground="white", font=(fam, 11, "bold"), padding=(12, 6))
             st.map(f"{nm}.TButton", background=[("active", COLORS[d]), ("disabled", COLORS["off"])])
+        st.configure("Big.Primary.TButton", font=(fam, 13, "bold"), padding=(18, 10))
         st.configure("Card.TLabelframe", padding=10)
         st.configure("Card.TLabelframe.Label", font=(fam, 12, "bold"), foreground=COLORS["primary_d"])
-        st.configure("Banner.TFrame", background=COLORS["banner"])
-        st.configure("BTitle.TLabel", background=COLORS["banner"], foreground=COLORS["primary_d"], font=(fam, 14, "bold"))
-        st.configure("BDesc.TLabel", background=COLORS["banner"], foreground=COLORS["ink"], font=(fam, 11))
+        st.configure("Title.TLabel", font=(fam, 17, "bold"), foreground=COLORS["primary_d"])
+        st.configure("Desc.TLabel", font=(fam, 11), foreground=COLORS["ink"])
         st.configure("Hint.TLabel", foreground=COLORS["muted"], font=(fam, 10))
+        st.configure("Bar.TFrame", background=COLORS["bar"])
+        st.configure("Bar.TLabel", background=COLORS["bar"], font=(fam, 10))
+        st.configure("Seg.TRadiobutton", padding=(12, 6), font=(fam, 11, "bold"))
+        st.configure("Toolbutton", padding=(12, 6), font=(fam, 11, "bold"))
+        st.map("Toolbutton", background=[("selected", COLORS["primary"])], foreground=[("selected", "white")])
 
-    def banner(self, parent, title, desc, topic):
-        f = ttk.Frame(parent, style="Banner.TFrame", padding=(12, 8))
+    def page_title(self, parent, title, desc, topic=None):
+        f = ttk.Frame(parent)
         f.pack(fill=tk.X, pady=(0, 10))
-        ttk.Label(f, text=title, style="BTitle.TLabel").pack(side=tk.LEFT)
-        ttk.Button(f, text="? 이 화면 도움말", command=lambda: self.show_help(topic)).pack(side=tk.RIGHT)
-        ttk.Label(f, text=desc, style="BDesc.TLabel", wraplength=720, justify=tk.LEFT).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(14, 8))
-        return f
+        ttk.Label(f, text=title, style="Title.TLabel").pack(side=tk.LEFT)
+        if topic:
+            ttk.Button(f, text="? 이 화면 설명", command=lambda: self.show_help(topic)).pack(side=tk.RIGHT)
+        ttk.Label(parent, text=desc, style="Desc.TLabel", wraplength=980, justify=tk.LEFT).pack(fill=tk.X, pady=(0, 10))
 
-    def tip(self, w, text):
-        Tip(w, text)
-        return w
+    def advanced(self, widget, **pack):
+        """고급 모드에서만 보이는 부품."""
+        self.adv.append((widget, pack))
+        return widget
 
-    # ------------------------------------------------------------------ 공통
+    def _apply_mode(self):
+        adv = self.st.get("mode") == "고급"
+        self.adv = [(w, pk) for w, pk in self.adv if w.winfo_exists()]
+        for w, pack in self.adv:
+            if adv:
+                (w.grid(**pack["grid"]) if "grid" in pack else w.pack(**pack))
+            else:
+                (w.grid_remove() if "grid" in pack else w.pack_forget())
+        self.btn_mode.configure(text="고급 모드 켜짐" if adv else "쉬운 모드 (고급 기능 숨김)")
+        if hasattr(self, "srv_nb"):
+            self.srv_nb.tab(self.srv_adv_tab, state="normal" if adv else "hidden")
+        self.s["mode_level"] = self.st.get("mode")
+
+    # ================================================================== 설정·DB
     def _load_settings(self):
         try:
             return json.loads(SETTINGS.read_text(encoding="utf-8"))
@@ -379,76 +185,185 @@ class App(tk.Tk):
             return {}
 
     def _save_settings(self):
-        d = {"config": self.v_cfg.get(), "excel": self.v_xlsx.get(), "mode": self.v_mode.get(), "host": self.v_host.get(),
-             "model": self.v_model.get(), "single_if": self.s.get("single_if", "")}
+        srv = self.st.get("server") or {}
+        self.s.update({"db": self.db.path if self.db else None, "server": srv.get("이름"), "model": self.v_model.get(),
+                       "mode_level": self.st.get("mode")})
         try:
-            SETTINGS.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
+            SETTINGS.write_text(json.dumps(self.s, ensure_ascii=False, indent=1), encoding="utf-8")
         except OSError:
             pass
 
-    def _build_top(self):
-        f = ttk.Frame(self, padding=(8, 8, 8, 6))
+    def _open_db(self, path, first=False):
+        new = not Path(path).exists()
+        if self.db:
+            self.db.close()
+        self.db = DB.TestDB(path)
+        if new and SAMPLE_XLSX.exists() and first and Path(path).resolve() == DEFAULT_DB.resolve():
+            self.db.import_excel(str(SAMPLE_XLSX), log=lambda m: None)
+            self.log("GUI", f"테스트 DB를 새로 만들고 예시 데이터를 넣었습니다: {path}")
+        self.st.set("db", self.db.path)
+
+    def refresh_summary(self):
+        try:
+            self.db.refresh_derived()
+            self.st.set("summary", self.db.summary())
+            runs = self.db.runs(1)
+            self.st.set("last_run", runs[0] if runs else None)
+        except Exception as e:
+            self.log("GUI", f"DB 읽기 오류: {e}")
+
+    def cfg_path(self, srv=None):
+        srv = srv or self.st.get("server") or {}
+        p = Path(srv.get("설정 파일") or "config.sample-server.yaml")
+        return p if p.is_absolute() else ROOT / p
+
+    def load_cfg(self):
+        from metatest.config import load_config
+        return DB.apply_server(load_config(str(self.cfg_path())), dict(self.st.get("server") or {}))
+
+    # ================================================================== 머리·메뉴·상태 표시줄
+    def _build_header(self):
+        f = tk.Frame(self, bg=COLORS["primary_d"], padx=14, pady=8)
         f.pack(fill=tk.X)
-        ttk.Label(f, text="설정 파일").grid(row=0, column=0, sticky="w")
-        self.tip(ttk.Entry(f, textvariable=self.v_cfg), "접속 정보·전문 레이아웃·장애 시나리오가 적힌 설정 파일 (.yaml)"
-                 ).grid(row=0, column=1, sticky="ew", padx=4)
-        ttk.Button(f, text="찾기", command=lambda: self._pick(self.v_cfg, [("설정", "*.yaml *.yml *.json")])).grid(row=0, column=2)
-        ttk.Label(f, text="테스트 엑셀").grid(row=1, column=0, sticky="w", pady=(4, 0))
-        self.tip(ttk.Entry(f, textvariable=self.v_xlsx), "테스트 케이스·결함관리대장 등이 든 엑셀. 테스트 결과가 이 파일에 채워진다 (백업 자동 생성)"
-                 ).grid(row=1, column=1, sticky="ew", padx=4, pady=(4, 0))
-        ttk.Button(f, text="찾기", command=lambda: self._pick(self.v_xlsx, [("엑셀", "*.xlsx")])).grid(row=1, column=2, pady=(4, 0))
-        ttk.Label(f, text="대상 서버").grid(row=0, column=3, sticky="e", padx=(14, 4))
-        cb = ttk.Combobox(f, textvariable=self.v_mode, values=MODES, state="readonly", width=22)
-        cb.grid(row=0, column=4, sticky="w")
-        cb.bind("<<ComboboxSelected>>", lambda e: self._mode_changed())
-        self.tip(cb, "무엇을 상대로 테스트할지. 연습은 '샘플 서버'. 바꾸면 설정 파일도 맞게 바뀐다")
-        ttk.Label(f, text="서버 주소").grid(row=1, column=3, sticky="e", padx=(14, 4), pady=(4, 0))
-        self.tip(ttk.Entry(f, textvariable=self.v_host, width=24), "서버가 있는 PC 주소. 이 PC면 127.0.0.1"
-                 ).grid(row=1, column=4, sticky="w", pady=(4, 0))
-        self.lbl_ready = tk.Label(f, text="● 확인 중", fg=COLORS["muted"], font=(self.fam, 13, "bold"))
-        self.lbl_ready.grid(row=0, column=5, rowspan=2, padx=(18, 0))
-        f.columnconfigure(1, weight=1)
+        tk.Label(f, text="metatest", fg="white", bg=COLORS["primary_d"], font=(self.fam, 16, "bold")).pack(side=tk.LEFT)
+        tk.Label(f, text="  인터페이스 테스트 도우미", fg="#bbdefb", bg=COLORS["primary_d"], font=(self.fam, 12)).pack(side=tk.LEFT)
+        self.btn_mode = tk.Button(f, text="", relief=tk.FLAT, bg="#1976d2", fg="white", activebackground="#1e88e5",
+                                  font=(self.fam, 10, "bold"), padx=10,
+                                  command=lambda: self.st.set("mode", "초보" if self.st.get("mode") == "고급" else "고급"))
+        self.btn_mode.pack(side=tk.RIGHT)
+        tip(self.btn_mode, "쉬운 모드: 꼭 필요한 버튼만 보입니다.\n고급 모드: 장애 주입, 동시 발사, 부하 스크립트, 실행 옵션 등이 더 보입니다.")
+        self.srv_combo_var = tk.StringVar()
+        cb = ttk.Combobox(f, textvariable=self.srv_combo_var, state="readonly", width=24, font=(self.fam, 11))
+        cb.pack(side=tk.RIGHT, padx=(4, 16))
+        cb.bind("<<ComboboxSelected>>", lambda e: self.select_server(self.srv_combo_var.get()))
+        self.srv_combo = cb
+        tk.Label(f, text="테스트 대상 서버", fg="white", bg=COLORS["primary_d"], font=(self.fam, 11)).pack(side=tk.RIGHT)
+        self._fill_server_combo()
 
-    def _pick(self, var, types):
-        p = filedialog.askopenfilename(initialdir=str(Path(var.get()).parent if var.get() else ROOT), filetypes=types)
-        if p:
-            var.set(p)
-            self._save_settings()
-            if var is self.v_xlsx:
-                self._reload_excel_hints()
+    def _fill_server_combo(self):
+        self.srv_combo.configure(values=[s["이름"] for s in self.db.servers()])
+        self.srv_combo_var.set((self.st.get("server") or {}).get("이름", ""))
+
+    def _build_sidebar(self, parent):
+        side = tk.Frame(parent, bg=COLORS["side"], width=200)
+        side.pack(side=tk.LEFT, fill=tk.Y)
+        side.pack_propagate(False)
+        self.nav = {}
+        tk.Label(side, text="메뉴", bg=COLORS["side"], fg="#90a4ae", font=(self.fam, 10), anchor="w", padx=16, pady=8).pack(fill=tk.X)
+        for key, label in PAGES:
+            b = tk.Label(side, text=label, bg=COLORS["side"], fg="white", font=(self.fam, 12, "bold"), anchor="w", padx=16, pady=12,
+                         cursor="hand2")
+            b.pack(fill=tk.X)
+            b.bind("<Button-1>", lambda e, k=key: self.show_page(k))
+            self.nav[key] = b
+        tk.Label(side, text="", bg=COLORS["side"]).pack(fill=tk.BOTH, expand=True)
+        self.lbl_db = tk.Label(side, text="", bg=COLORS["side"], fg="#90a4ae", font=(self.fam, 9), wraplength=180, justify=tk.LEFT,
+                               anchor="w", padx=12, pady=10)
+        self.lbl_db.pack(fill=tk.X)
+        tip(self.lbl_db, "테스트 데이터가 저장되는 파일입니다. '테스트 데이터' 화면에서 바꾸거나 엑셀로 내보낼 수 있습니다.")
+        self.st.on("db", lambda k, v: self.lbl_db.configure(text=f"테스트 DB\n{Path(v).name}"))
+        self.lbl_db.configure(text=f"테스트 DB\n{Path(self.db.path).name}")
+
+    def show_page(self, key):
+        for k, f in self.pages.items():
+            f.pack_forget()
+            self.nav[k].configure(bg=COLORS["side_sel"] if k == key else COLORS["side"])
+        self.pages[key].pack(fill=tk.BOTH, expand=True)
+        self.s["page"] = key
+        if key == "data":
+            self.data_load()
+        elif key == "results":
+            self.results_refresh()
+        elif key == "server":
+            self.srv_list_load()
+
+    def _build_statusbar(self):
+        bar = ttk.Frame(self, style="Bar.TFrame", padding=(10, 5))
+        bar.pack(fill=tk.X, side=tk.BOTTOM)
+        self.sb_server = tk.Label(bar, text="", bg=COLORS["bar"], font=(self.fam, 10, "bold"))
+        self.sb_server.pack(side=tk.LEFT)
+        tip(self.sb_server, "테스트 대상 서버와 포트 상태. 초록 = 준비 완료")
+        ttk.Separator(bar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=10)
+        self.sb_job = tk.Label(bar, text="", bg=COLORS["bar"], font=(self.fam, 10, "bold"))
+        self.sb_job.pack(side=tk.LEFT)
+        ttk.Separator(bar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=10)
+        self.sb_sum = tk.Label(bar, text="", bg=COLORS["bar"], font=(self.fam, 10))
+        self.sb_sum.pack(side=tk.LEFT)
+        tip(self.sb_sum, "테스트 케이스 수행 결과 (성공 / 실패 / 아직 안 함)")
+        ttk.Separator(bar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=10)
+        self.sb_def = tk.Label(bar, text="", bg=COLORS["bar"], font=(self.fam, 10, "bold"), cursor="hand2")
+        self.sb_def.pack(side=tk.LEFT)
+        self.sb_def.bind("<Button-1>", lambda e: self.open_table(DB.SHEET_DEFECTS))
+        tip(self.sb_def, "아직 끝나지 않은 결함(문제) 수. 누르면 결함 목록으로 갑니다")
+        self.btn_console = ttk.Button(bar, text="실행 출력 보기 ▲", command=self.toggle_console)
+        self.btn_console.pack(side=tk.RIGHT)
+        self.sb_last = tk.Label(bar, text="", bg=COLORS["bar"], fg=COLORS["muted"], font=(self.fam, 9), anchor="e")
+        self.sb_last.pack(side=tk.RIGHT, padx=10, fill=tk.X, expand=True)
+        self.st.on(["server", "ready"], lambda k, v: self._sb_server())
+        self.st.on("job", lambda k, v: self._sb_job())
+        self.st.on("summary", lambda k, v: self._sb_summary())
+        self.st.on("last_run", lambda k, v: self._sb_job())
+
+    def _sb_server(self):
+        srv = (self.st.get("server") or {}).get("이름", "(없음)")
+        ready = self.st.get("ready")
+        color = {"준비 완료": COLORS["good"], "꺼짐": COLORS["muted"]}.get(ready, COLORS["warn"])
+        self.sb_server.configure(text=f"● {srv}: {ready}", fg=color)
+
+    def _sb_job(self):
+        if self.job:
+            secs = int(time.time() - self.job_t0)
+            self.sb_job.configure(text=f"⏳ {self.st.get('job')} 실행 중 ({secs // 60}:{secs % 60:02d})", fg=COLORS["warn"])
+        else:
+            lr = self.st.get("last_run")
+            if lr:
+                ok = lr.get("결과") == "완료"
+                self.sb_job.configure(text=f"{'✔' if ok else '✖'} 마지막 실행: {JOB_NAMES.get(lr['작업'], lr['작업'])} "
+                                           f"{(lr.get('종료') or '')[11:16]} {lr.get('결과')}",
+                                      fg=COLORS["good"] if ok else COLORS["bad"])
             else:
-                self._fill_if_list()
-                self._single_reload()
+                self.sb_job.configure(text="실행한 작업 없음", fg=COLORS["muted"])
 
-    def _mode_changed(self):
-        mode = self.v_mode.get()
-        if mode == MODES[2] and "sample-server" in self.v_cfg.get():
-            self.v_cfg.set(str(ROOT / ("config.yaml" if (ROOT / "config.yaml").exists() else "config.example.yaml")))
-        elif mode != MODES[2] and "sample-server" not in self.v_cfg.get():
-            self.v_cfg.set(str(ROOT / "config.sample-server.yaml"))
-        self._save_settings()
-        self.log("GUI", f"대상 서버: {mode}, 설정 파일: {self.v_cfg.get()}")
-        self._fill_if_list()
-        self._single_reload()
+    def _sb_summary(self):
+        s = self.st.get("summary") or {}
+        self.sb_sum.configure(text=f"케이스 {s.get('케이스', 0)}건: 성공 {s.get('성공', 0)} · 실패 {s.get('실패', 0)} · 안 함 {s.get('미수행', 0)}")
+        n = s.get("열린 결함", 0)
+        self.sb_def.configure(text=f"열린 결함 {n}건", fg=COLORS["bad"] if n else COLORS["good"])
 
-    def _build_console(self, pw):
-        f = ttk.LabelFrame(pw, text="실행 출력 (서버·테스트 도구의 메시지가 모두 여기에 나옵니다)", style="Card.TLabelframe")
-        pw.add(f, weight=2)
-        bar = ttk.Frame(f)
+    def _tick(self):
+        if self.job:
+            self._sb_job()
+        self.after(1000, self._tick)
+
+    # ================================================================== 실행 출력
+    def _build_console(self, f):
+        bar = ttk.Frame(f, padding=(10, 4))
         bar.pack(fill=tk.X)
-        ttk.Label(bar, text="빨강 = 오류·실패, 주황 = 주의, 초록 = 성공, 파랑 = 이 프로그램 안내", style="Hint.TLabel").pack(side=tk.LEFT)
+        ttk.Label(bar, text="실행 출력", font=(self.fam, 11, "bold")).pack(side=tk.LEFT)
+        ttk.Label(bar, text="  빨강 = 오류·실패, 주황 = 주의, 초록 = 성공, 파랑 = 안내", style="Hint.TLabel").pack(side=tk.LEFT)
         ttk.Button(bar, text="지우기", command=lambda: self.console.delete("1.0", tk.END)).pack(side=tk.RIGHT)
         self.v_follow = tk.BooleanVar(value=True)
         ttk.Checkbutton(bar, text="자동 스크롤", variable=self.v_follow).pack(side=tk.RIGHT, padx=6)
-        self.console = ScrolledText(f, height=10, font=(self.mono, 10), bg="#fafafa")
+        self.console = ScrolledText(f, height=9, font=(self.mono, 10), bg="#fafafa")
         self.console.pack(fill=tk.BOTH, expand=True)
         for tag, color in (("err", COLORS["bad"]), ("ok", COLORS["good"]), ("gui", COLORS["primary"]), ("warn", COLORS["warn"])):
             self.console.tag_configure(tag, foreground=color)
+        self.console_shown = False
+
+    def toggle_console(self, show=None):
+        show = (not self.console_shown) if show is None else show
+        if show and not self.console_shown:
+            self.body.add(self.console_box, weight=2)
+        elif not show and self.console_shown:
+            self.body.forget(self.console_box)
+        self.console_shown = show
+        self.btn_console.configure(text="실행 출력 숨기기 ▼" if show else "실행 출력 보기 ▲")
 
     def log(self, src, line):
         self.out_q.put((src, line))
 
-    def _line_tag(self, src, line):
+    @staticmethod
+    def _line_tag(src, line):
         if src == "GUI":
             return "gui"
         if re.search(r"ERROR|Exception|실패|불일치|BURST_DOUBLE|이중 처리 의심|오류", line):
@@ -463,10 +378,12 @@ class App(tk.Tk):
         try:
             while True:
                 src, line = self.out_q.get_nowait()
-                self.console.insert(tk.END, f"[{src}] {line}\n", self._line_tag(src, line))
+                tag = self._line_tag(src, line)
+                self.console.insert(tk.END, f"[{src}] {line}\n", tag)
                 if self.v_follow.get():
                     self.console.see(tk.END)
-                self._watch_summary(src, line)
+                self.sb_last.configure(text=f"[{src}] {line[:110]}", fg=COLORS["bad"] if tag == "err" else COLORS["muted"])
+                self._watch_job_line(src, line)
         except queue.Empty:
             pass
         try:
@@ -482,53 +399,734 @@ class App(tk.Tk):
     def bg(self, fn, *a):
         threading.Thread(target=fn, args=a, daemon=True).start()
 
-    def select_tab(self, name):
-        self.nb.select(self.tab_index[name])
+    # ================================================================== 작업 실행 (한 번에 하나)
+    def run_job(self, cmd, extra=(), need_server=True):
+        if self.job and self.job.alive():
+            messagebox.showinfo("실행 중", f"'{self.st.get('job')}' 작업이 아직 실행 중입니다. 끝나거나 중지한 뒤 실행하세요.")
+            return False
+        srv = self.st.get("server") or {}
+        if need_server and self.st.get("ready") != "준비 완료":
+            if not messagebox.askyesno("서버 확인", f"테스트 대상 서버 '{srv.get('이름')}'가 아직 준비되지 않았습니다 ({self.st.get('ready')}).\n"
+                                                   "그래도 실행할까요? (응답 없음으로 대부분 실패합니다)"):
+                return False
+        args = [sys.executable, "-m", "metatest", cmd, "-c", str(self.cfg_path())]
+        if cmd != "burst":
+            args += ["-x", self.db.path]
+        else:
+            args += ["--db", self.db.path]
+        if srv.get("이름"):
+            args += ["--server", srv["이름"]]
+        args += list(extra)
+        self.db.con.commit()
+        self.log("GUI", "실행: " + " ".join(f'"{a}"' if " " in a else a for a in args[1:]))
+        self.job_t0 = time.time()
+        self.job_summary = ""
+        name = JOB_NAMES.get(cmd, cmd)
 
-    # ------------------------------------------------------------------ ① 서버
-    def _tab_server(self):
-        t = ttk.Frame(self.nb, padding=12)
-        self.nb.add(t, text="① 서버")
-        self.banner(t, "① 서버 띄우기", "테스트할 상대 서버를 시작하고, 포트가 모두 '열림'(초록)이 되는지 봅니다. 모든 테스트의 출발점입니다.",
-                    "tab_server")
-        btn = ttk.Frame(t)
-        btn.pack(fill=tk.X)
-        self.tip(ttk.Button(btn, text="▶ 서버 시작", style="Good.TButton", command=self.start_servers),
-                 "위에서 고른 '대상 서버'를 시작합니다. 로컬 jar는 가상 기관 → FEP 순서로 띄웁니다").pack(side=tk.LEFT)
-        self.tip(ttk.Button(btn, text="■ 서버 중지", style="Danger.TButton", command=self.stop_servers),
-                 "이 프로그램에서 띄운 서버(또는 도커 컨테이너)를 끕니다").pack(side=tk.LEFT, padx=8)
-        self.tip(ttk.Button(btn, text="도커 로그 보기", command=self.docker_logs), "도커 컨테이너의 최근 로그 100줄").pack(side=tk.LEFT, padx=8)
-        self.tip(ttk.Button(btn, text="jar 빌드 (mvn package)", command=self.build_jar),
-                 "샘플 서버 소스를 빌드합니다. Maven 필요. 사내망에서 막히면 공유 폴더의 jar를 복사하세요").pack(side=tk.LEFT)
+        def done(p, code):
+            def fin():
+                self.job = None
+                self.st.set("job", None)
+                self.refresh_summary()
+                self.results_refresh()
+                if self.pages["data"].winfo_ismapped():
+                    self.data_load()
+                self.log("GUI", f"{name} 끝 ({time.time() - self.job_t0:.0f}초, 코드 {code})")
+            self.ui(fin)
+        self.job = Proc(cmd, args, ROOT, self.out_q, done)
+        self.st.set("job", name)
+        return True
 
-        g = ttk.LabelFrame(t, text="포트 상태 (3초마다 자동 확인)", style="Card.TLabelframe")
-        g.pack(fill=tk.X, pady=12)
-        self.st_labels = {}
-        for i, (name, port, _, desc) in enumerate(ENDPOINTS):
-            ttk.Label(g, text=name, width=14, font=(self.fam, 11, "bold")).grid(row=i, column=0, sticky="w", pady=2)
-            ttk.Label(g, text=f":{port}", width=6).grid(row=i, column=1, sticky="w")
-            lb = tk.Label(g, text="확인 중", width=8, bg=COLORS["off"], fg="white", font=(self.fam, 11, "bold"))
-            lb.grid(row=i, column=2, padx=6, pady=2)
-            ttk.Label(g, text=desc, style="Hint.TLabel", width=34).grid(row=i, column=3, sticky="w")
-            info = ttk.Label(g, text="", foreground=COLORS["ink"])
+    def stop_job(self):
+        if self.job and self.job.alive():
+            self.log("GUI", "작업 중지 요청 (단계마다 저장되므로 끝난 부분 결과는 남습니다)")
+            self.bg(self.job.stop)
+
+    def _watch_job_line(self, src, line):
+        if not self.job or src != self.job.name:
+            return
+        if "→ 구간" in line or re.search(r"→ [\d.]+TPS", line) or "합계:" in line or "이중 처리" in line:
+            self.job_summary = line.strip()
+            if hasattr(self, "wiz_live"):
+                self.wiz_live.configure(text=self.job_summary)
+
+    # ================================================================== 🏠 단계별 진행 (마법사)
+    def _page_wizard(self, p):
+        self.page_title(p, "단계별 진행", "순서대로 따라 하면 테스트가 끝납니다. 각 단계에서 큰 파란 버튼 하나만 누르면 됩니다. "
+                                         "단계를 건너뛰거나 다시 해도 됩니다.", "start")
+        box = ttk.Frame(p)
+        box.pack(fill=tk.BOTH, expand=True)
+        left = ttk.Frame(box)
+        left.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 16))
+        self.wiz_steps = [
+            ("서버 준비", "테스트할 상대 서버를 켭니다."),
+            ("테스트 데이터 확인", "무엇을 테스트할지(인터페이스·케이스) 확인합니다."),
+            ("케이스 자동 만들기", "인터페이스마다 기본 테스트 케이스를 만듭니다. (선택)"),
+            ("기능 테스트", "한 건씩 보내서 정해진 대로 응답하는지 봅니다."),
+            ("성능 테스트", "거래를 많이 보내서 속도·처리량을 잽니다."),
+            ("장애·복구 테스트", "고장을 일부러 내고, 거래를 잃거나 두 번 처리하지 않는지 봅니다."),
+            ("결과 정리", "실패한 것과 결함(문제)을 정리하고 보고서를 냅니다."),
+        ]
+        self.wiz_btns = []
+        for i, (t, _) in enumerate(self.wiz_steps):
+            b = tk.Label(left, text="", anchor="w", font=(self.fam, 12, "bold"), padx=12, pady=10, width=22, cursor="hand2",
+                         bg="#eceff1")
+            b.pack(fill=tk.X, pady=2)
+            b.bind("<Button-1>", lambda e, i=i: self.wiz_go(i))
+            self.wiz_btns.append(b)
+        right = ttk.Frame(box)
+        right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.wiz_head = ttk.Label(right, text="", style="Title.TLabel")
+        self.wiz_head.pack(anchor="w")
+        self.wiz_what = ttk.Label(right, text="", style="Desc.TLabel", wraplength=780, justify=tk.LEFT)
+        self.wiz_what.pack(anchor="w", pady=(6, 10))
+        self.wiz_body = ttk.Frame(right)
+        self.wiz_body.pack(fill=tk.BOTH, expand=True)
+        self.wiz_live = tk.Label(right, text="", fg=COLORS["primary_d"], font=(self.fam, 11), anchor="w", justify=tk.LEFT, wraplength=780)
+        self.wiz_live.pack(fill=tk.X, pady=4)
+        nav = ttk.Frame(right)
+        nav.pack(fill=tk.X, side=tk.BOTTOM, pady=(8, 0))
+        self.wiz_prev = ttk.Button(nav, text="◀ 이전 단계", command=lambda: self.wiz_go(self.wiz_i - 1))
+        self.wiz_prev.pack(side=tk.LEFT)
+        self.wiz_next = ttk.Button(nav, text="다음 단계 ▶", style="Primary.TButton", command=lambda: self.wiz_go(self.wiz_i + 1))
+        self.wiz_next.pack(side=tk.RIGHT)
+        self.wiz_i = int(self.s.get("wiz_step", 0))
+        self.wiz_go(self.wiz_i)
+
+    def wiz_done(self):
+        s, ready = self.st.get("summary") or {}, self.st.get("ready")
+        runs = {r["작업"] for r in self.db.runs(200)}
+        return [ready == "준비 완료", s.get("케이스", 0) > 0, bool(runs & {"generate", "all"}),
+                s.get("성공", 0) + s.get("실패", 0) > 0, s.get("성능 적합", 0) + s.get("성능 부적합", 0) > 0,
+                s.get("장애복구 적합", 0) + s.get("장애복구 부적합", 0) > 0,
+                s.get("성공", 0) + s.get("실패", 0) > 0 and s.get("열린 결함", 0) == 0]
+
+    def wiz_go(self, i):
+        i = max(0, min(len(self.wiz_steps) - 1, i))
+        self.wiz_i = self.s["wiz_step"] = i
+        self.wiz_live.configure(text="")
+        self._wiz_refresh(rebuild=True)
+
+    def _wiz_refresh(self, rebuild=False):
+        if not hasattr(self, "wiz_btns"):
+            return
+        done = self.wiz_done()
+        for k, b in enumerate(self.wiz_btns):
+            mark = "✔" if done[k] else ("▶" if k == self.wiz_i else "○")
+            b.configure(text=f" {mark}  {k + 1}. {self.wiz_steps[k][0]}",
+                        bg=COLORS["primary"] if k == self.wiz_i else ("#e8f5e9" if done[k] else "#eceff1"),
+                        fg="white" if k == self.wiz_i else (COLORS["good_d"] if done[k] else COLORS["ink"]))
+        t, what = self.wiz_steps[self.wiz_i]
+        self.wiz_head.configure(text=f"{self.wiz_i + 1}단계. {t}" + ("   ✔ 완료" if done[self.wiz_i] else ""))
+        self.wiz_what.configure(text=what)
+        self.wiz_prev.configure(state=tk.NORMAL if self.wiz_i > 0 else tk.DISABLED)
+        self.wiz_next.configure(state=tk.NORMAL if self.wiz_i < len(self.wiz_steps) - 1 else tk.DISABLED)
+        if rebuild or getattr(self, "_wiz_built", None) != self.wiz_i:
+            for w in self.wiz_body.winfo_children():
+                w.destroy()
+            self.wiz_dyn = {}
+            [self._wz_server, self._wz_data, self._wz_generate, self._wz_functional, self._wz_perf, self._wz_dr,
+             self._wz_wrapup][self.wiz_i](self.wiz_body)
+            self._wiz_built = self.wiz_i
+        upd = self.wiz_dyn.get("update")
+        if upd:
+            upd()
+
+    def _wz_info(self, parent, lines):
+        f = ttk.LabelFrame(parent, text="알아 두기", style="Card.TLabelframe")
+        f.pack(fill=tk.X, pady=(12, 0))
+        ttk.Label(f, text="\n".join("· " + x for x in lines), justify=tk.LEFT, wraplength=760).pack(anchor="w")
+
+    def _wz_status(self, parent):
+        lb = tk.Label(parent, text="", font=(self.fam, 13, "bold"), anchor="w", justify=tk.LEFT)
+        lb.pack(fill=tk.X, pady=(12, 0))
+        return lb
+
+    def _wz_job_buttons(self, parent, cmd, label, extra_fn=lambda: (), need_server=True):
+        row = ttk.Frame(parent)
+        row.pack(fill=tk.X, pady=(4, 0))
+        ttk.Button(row, text=label, style="Big.Primary.TButton",
+                   command=lambda: self.run_job(cmd, extra_fn(), need_server)).pack(side=tk.LEFT)
+        ttk.Button(row, text="■ 중지", style="Danger.TButton", command=self.stop_job).pack(side=tk.LEFT, padx=10)
+        return row
+
+    def _wz_server(self, p):
+        srv = self.st.get("server") or {}
+        ttk.Label(p, text=f"지금 대상 서버:  {srv.get('이름', '(없음)')}   ({srv.get('종류', '')}, {srv.get('호스트', '')})",
+                  font=(self.fam, 12, "bold")).pack(anchor="w")
+        ttk.Label(p, text="다른 서버로 바꾸려면 화면 위쪽 '테스트 대상 서버'에서 고르세요. 새 서버는 '서버' 메뉴에서 등록합니다.",
+                  style="Hint.TLabel").pack(anchor="w", pady=(2, 10))
+        row = ttk.Frame(p)
+        row.pack(fill=tk.X)
+        can_start = srv.get("종류") in DB.SERVER_KINDS[:3]
+        b = ttk.Button(row, text="▶ 서버 켜기", style="Big.Primary.TButton", command=self.start_server)
+        b.pack(side=tk.LEFT)
+        if not can_start:
+            b.configure(state=tk.DISABLED)
+            ttk.Label(row, text="  외부 서버는 담당자가 켜 둡니다. 아래 상태만 확인하세요.", style="Hint.TLabel").pack(side=tk.LEFT)
+        ttk.Button(row, text="■ 서버 끄기", style="Danger.TButton", command=self.stop_server).pack(side=tk.LEFT, padx=10)
+        st = self._wz_status(p)
+        ports = ttk.Frame(p)
+        ports.pack(fill=tk.X, pady=6)
+
+        def update():
+            r = self.st.get("ready")
+            st.configure(text={"준비 완료": "✔ 서버 준비 완료. '다음 단계'로 가세요.", "꺼짐": "서버가 꺼져 있습니다. '서버 켜기'를 누르세요.",
+                               }.get(r, f"⏳ {r} … (켜는 데 10~30초 걸립니다)"),
+                         fg=COLORS["good"] if r == "준비 완료" else COLORS["warn"])
+            for w in ports.winfo_children():
+                w.destroy()
+            for name, (up, _) in (self.st.get("ports") or {}).items():
+                tk.Label(ports, text=f" {name} {'열림' if up else '닫힘'} ", bg=COLORS["good"] if up else COLORS["off"], fg="white",
+                         font=(self.fam, 10, "bold")).pack(side=tk.LEFT, padx=3)
+        self.wiz_dyn["update"] = update
+        self._wz_info(p, ["처음이면 '샘플 서버 (내 PC)'로 연습하세요. Java 21이 필요합니다. 없으면 '파이썬 모의 서버'를 고르세요.",
+                          "켜지는 동안의 메시지는 아래 '실행 출력 보기'에서 볼 수 있습니다."])
+
+    def _wz_data(self, p):
+        st = self._wz_status(p)
+        row = ttk.Frame(p)
+        row.pack(fill=tk.X, pady=8)
+        ttk.Button(row, text="표 열어 보기", style="Big.Primary.TButton", command=lambda: self.open_table(DB.SHEET_CASES)).pack(side=tk.LEFT)
+        ttk.Button(row, text="엑셀에서 가져오기", command=self.excel_import).pack(side=tk.LEFT, padx=10)
+        ttk.Button(row, text="예시 데이터 넣기", command=self.load_sample).pack(side=tk.LEFT)
+
+        def update():
+            s = self.st.get("summary") or {}
+            st.configure(text=f"인터페이스 {s.get('인터페이스', 0)}개, 테스트 케이스 {s.get('케이스', 0)}건, "
+                              f"성능 시나리오 {s.get('성능', 0)}개, 장애·복구 시나리오 {s.get('장애복구', 0)}개가 있습니다.",
+                         fg=COLORS["good"] if s.get("케이스") else COLORS["warn"])
+        self.wiz_dyn["update"] = update
+        self._wz_info(p, ["테스트 케이스 한 줄 = 확인할 상황 하나입니다. '요청 데이터'(보낼 값)와 '기대 응답코드'(받아야 할 결과)가 있어야 자동으로 돕니다.",
+                          "엑셀로 관리하던 내용이 있으면 '엑셀에서 가져오기'로 한 번에 넣을 수 있습니다.",
+                          "표에서 줄을 두 번 누르면 고칠 수 있고, 각 칸 아래에 무엇을 적는지 설명이 나옵니다."])
+
+    def _wz_generate(self, p):
+        st = self._wz_status(p)
+        self._wz_job_buttons(p, "generate", "케이스 자동 만들기", need_server=False)
+
+        def update():
+            s = self.st.get("summary") or {}
+            st.configure(text=f"지금 케이스 {s.get('케이스', 0)}건. 인터페이스 목록에 있는데 케이스가 하나도 없는 인터페이스만 새로 만듭니다.",
+                         fg=COLORS["ink"])
+        self.wiz_dyn["update"] = update
+        self._wz_info(p, ["이미 케이스가 있는 인터페이스는 건드리지 않으니 여러 번 눌러도 됩니다.",
+                          "만든 뒤 '테스트 데이터'에서 내용을 고칠 수 있습니다. 필요 없으면 이 단계는 건너뛰어도 됩니다."])
+
+    def _wz_functional(self, p):
+        st = self._wz_status(p)
+        v_pending = tk.BooleanVar(value=False)
+        v_only = tk.StringVar()
+
+        def extra():
+            e = []
+            if v_pending.get():
+                e.append("--pending")
+            if v_only.get().strip():
+                e += ["--only", v_only.get().strip()]
+            return e
+        self._wz_job_buttons(p, "functional", "기능 테스트 시작", extra)
+        opt = ttk.Frame(p)
+        opt.pack(fill=tk.X, pady=6)
+        tip(ttk.Checkbutton(opt, text="실패했거나 아직 안 한 것만 다시", variable=v_pending), "결함을 고친 뒤 다시 확인(재검증)할 때 씁니다").pack(side=tk.LEFT)
+        a = ttk.Frame(opt)
+        ttk.Label(a, text="   특정 케이스만").pack(side=tk.LEFT)
+        tip(ttk.Entry(a, textvariable=v_only, width=28), "예) TC-FEP-001,TC-FEP-003").pack(side=tk.LEFT, padx=4)
+        self.advanced(a, side=tk.LEFT)
+        a.pack(side=tk.LEFT) if self.st.get("mode") == "고급" else None
+        btns = ttk.Frame(p)
+        btns.pack(fill=tk.X, pady=4)
+        ttk.Button(btns, text="실패한 케이스 보기", command=lambda: self.open_table(DB.SHEET_CASES, "실패")).pack(side=tk.LEFT)
+        ttk.Button(btns, text="결함 목록 보기", command=lambda: self.open_table(DB.SHEET_DEFECTS)).pack(side=tk.LEFT, padx=8)
+
+        def update():
+            s = self.st.get("summary") or {}
+            if s.get("성공", 0) + s.get("실패", 0) == 0:
+                st.configure(text="아직 실행하지 않았습니다.", fg=COLORS["muted"])
+            else:
+                st.configure(text=f"✔ 성공 {s['성공']}건    ✖ 실패 {s['실패']}건    – 아직 안 함 {s['미수행']}건",
+                             fg=COLORS["bad"] if s["실패"] else COLORS["good"])
+        self.wiz_dyn["update"] = update
+        self._wz_info(p, ["실패한 케이스는 '결함 관리'에 자동으로 등록됩니다.",
+                          "실패 원인은 '결과·로그'에서 거래번호로 전문 로그를 찾아 확인합니다.",
+                          "연습용 샘플에는 일부러 실패하는 케이스(TC-FEP-099)가 하나 있습니다."])
+
+    def _wz_perf(self, p):
+        st = self._wz_status(p)
+        v_quick = tk.StringVar(value="quick")
+
+        def extra():
+            return ["--scale", "0.005" if v_quick.get() == "quick" else "1"]
+        self._wz_job_buttons(p, "performance", "성능 테스트 시작", extra)
+        opt = ttk.Frame(p)
+        opt.pack(fill=tk.X, pady=6)
+        ttk.Radiobutton(opt, text="빠른 점검 (시나리오마다 몇 초, 돌아가는지만 확인)", value="quick", variable=v_quick).pack(anchor="w")
+        ttk.Radiobutton(opt, text="실제 측정 (표에 적힌 시간 그대로, 수십 분 이상)", value="full", variable=v_quick).pack(anchor="w")
+        b = ttk.Frame(p)
+        b.pack(fill=tk.X, pady=4)
+        ttk.Button(b, text="성능 시나리오·기준값 보기", command=lambda: self.open_table(DB.SHEET_PERF)).pack(side=tk.LEFT)
+        self.advanced(ttk.Button(b, text="JMeter·k6 스크립트 만들기", command=lambda: self.run_job("export-load", ["--out-dir", "loadtest"], False)),
+                      side=tk.LEFT, padx=8)
+        if self.st.get("mode") == "고급":
+            self.adv[-1][0].pack(side=tk.LEFT, padx=8)
+
+        def update():
+            s = self.st.get("summary") or {}
+            n = s.get("성능 적합", 0) + s.get("성능 부적합", 0)
+            st.configure(text=f"시나리오 {s.get('성능', 0)}개 중 측정 {n}개: 적합 {s.get('성능 적합', 0)}, 부적합 {s.get('성능 부적합', 0)}"
+                         if n else "아직 실행하지 않았습니다.",
+                         fg=COLORS["bad"] if s.get("성능 부적합") else (COLORS["good"] if n else COLORS["muted"]))
+        self.wiz_dyn["update"] = update
+        self._wz_info(p, ["TPS = 1초에 처리하는 거래 수. 기준값(목표 TPS·응답시간·오류율)은 '성능 시나리오' 표 위쪽에서 바꿉니다.",
+                          "샘플의 PT-08은 일부러 서버를 느리게 만들어 '부적합'이 나오는 연습용입니다."])
+
+    def _wz_dr(self, p):
+        st = self._wz_status(p)
+        self._wz_job_buttons(p, "failover", "장애·복구 테스트 시작")
+        b = ttk.Frame(p)
+        b.pack(fill=tk.X, pady=8)
+        ttk.Button(b, text="장애·복구 시나리오 보기", command=lambda: self.open_table(DB.SHEET_DR)).pack(side=tk.LEFT)
+
+        def update():
+            s = self.st.get("summary") or {}
+            n = s.get("장애복구 적합", 0) + s.get("장애복구 부적합", 0)
+            st.configure(text=f"시나리오 {s.get('장애복구', 0)}개 중 측정 {n}개: 적합 {s.get('장애복구 적합', 0)}, 부적합 {s.get('장애복구 부적합', 0)}"
+                         if n else "아직 실행하지 않았습니다.",
+                         fg=COLORS["bad"] if s.get("장애복구 부적합") else (COLORS["good"] if n else COLORS["muted"]))
+        self.wiz_dyn["update"] = update
+        self._wz_info(p, ["거래를 보내는 도중에 고장을 내고, 고친 뒤 보낸 거래와 서버 기록(원장)을 하나씩 맞춰 봅니다(대사).",
+                          "불명·중복·유실이 모두 0이고 대사가 '일치'면 적합입니다.",
+                          "어떤 고장을 낼지는 설정 파일의 failover.scenarios에 적혀 있습니다. 시나리오 하나에 20초쯤 걸립니다."])
+
+    def _wz_wrapup(self, p):
+        st = self._wz_status(p)
+        row = ttk.Frame(p)
+        row.pack(fill=tk.X, pady=8)
+        ttk.Button(row, text="결함 목록 보기", style="Big.Primary.TButton", command=lambda: self.open_table(DB.SHEET_DEFECTS)).pack(side=tk.LEFT)
+        ttk.Button(row, text="실행 보고서 보기", command=lambda: self.show_page("results")).pack(side=tk.LEFT, padx=10)
+        ttk.Button(row, text="엑셀로 내보내기", command=self.excel_export).pack(side=tk.LEFT)
+
+        def update():
+            s = self.st.get("summary") or {}
+            st.configure(text=f"케이스 성공 {s.get('성공', 0)} / 실패 {s.get('실패', 0)} / 안 함 {s.get('미수행', 0)}\n"
+                              f"성능 적합 {s.get('성능 적합', 0)} / 부적합 {s.get('성능 부적합', 0)}    "
+                              f"장애·복구 적합 {s.get('장애복구 적합', 0)} / 부적합 {s.get('장애복구 부적합', 0)}\n"
+                              f"결함 {s.get('결함', 0)}건 중 아직 열린 것 {s.get('열린 결함', 0)}건",
+                         fg=COLORS["bad"] if s.get("열린 결함") else COLORS["good"])
+        self.wiz_dyn["update"] = update
+        self._wz_info(p, ["결함은 '등록 → 조치중 → 수정완료' 순서로 상태를 바꿉니다. 개발자가 고쳤다고 하면 상태를 '수정완료'로 바꾸고,",
+                          "4단계 기능 테스트를 '실패했거나 아직 안 한 것만 다시'로 돌리면 통과한 결함은 자동으로 '종료'됩니다.",
+                          "'엑셀로 내보내기'는 보고·공유용입니다. 원본은 테스트 DB에 있습니다."])
+
+    # ================================================================== 📋 테스트 데이터
+    def _page_data(self, p):
+        self.page_title(p, "테스트 데이터", "엑셀 탭과 같은 표 5개를 보고 고칩니다. 줄을 두 번 누르면 고치고, 아래 버튼으로 추가·복사·삭제합니다. "
+                                         "바꾼 내용은 바로 테스트 DB에 저장됩니다.", "tab_data")
+        seg = ttk.Frame(p)
+        seg.pack(fill=tk.X)
+        self.v_sheet = tk.StringVar(value=DB.SHEET_CASES)
+        for sh in DB.SHEET_ORDER:
+            ttk.Radiobutton(seg, text=FRIENDLY[sh], value=sh, variable=self.v_sheet, style="Toolbutton",
+                            command=self.data_load).pack(side=tk.LEFT, padx=(0, 4))
+        self.data_help = ttk.Label(p, text="", style="Hint.TLabel", wraplength=1000)
+        self.data_help.pack(fill=tk.X, pady=(6, 4))
+        self.set_box = ttk.LabelFrame(p, text="기준값 (판정에 쓰임)", style="Card.TLabelframe")
+        tools = ttk.Frame(p)
+        tools.pack(fill=tk.X, pady=(0, 6))
+        self.tools = tools
+        ttk.Label(tools, text="찾기").pack(side=tk.LEFT)
+        self.v_filter = tk.StringVar()
+        e = ttk.Entry(tools, textvariable=self.v_filter, width=24)
+        e.pack(side=tk.LEFT, padx=4)
+        e.bind("<KeyRelease>", lambda ev: self.data_load(keep_scroll=True))
+        tip(e, "아무 칸에나 이 글자가 들어 있는 줄만 보여 줍니다. 예) 실패, IF-FEP-003")
+        self.lbl_count = ttk.Label(tools, text="", style="Hint.TLabel")
+        self.lbl_count.pack(side=tk.LEFT, padx=8)
+        for txt, fn, style in (("엑셀로 내보내기", self.excel_export, "TButton"), ("엑셀에서 가져오기", self.excel_import, "TButton")):
+            ttk.Button(tools, text=txt, command=fn, style=style).pack(side=tk.RIGHT, padx=(6, 0))
+        self.advanced(ttk.Button(tools, text="다른 DB 파일 열기", command=self.db_open_other), side=tk.RIGHT, padx=(6, 0))
+        self.grid_data = Grid(p, self.fam, height=16)
+        self.grid_data.pack(fill=tk.BOTH, expand=True)
+        self.grid_data.tree.bind("<Double-1>", lambda e: self.data_edit())
+        self.grid_data.tree.bind("<Delete>", lambda e: self.data_delete())
+        btn = ttk.Frame(p)
+        btn.pack(fill=tk.X, pady=(8, 0))
+        ttk.Button(btn, text="＋ 추가", style="Primary.TButton", command=self.data_add).pack(side=tk.LEFT)
+        ttk.Button(btn, text="✎ 고치기", command=self.data_edit).pack(side=tk.LEFT, padx=6)
+        ttk.Button(btn, text="⧉ 복사해서 추가", command=self.data_copy).pack(side=tk.LEFT)
+        ttk.Button(btn, text="🗑 삭제", style="Danger.TButton", command=self.data_delete).pack(side=tk.LEFT, padx=6)
+        ttk.Label(btn, text="초록 = 성공·적합·종료, 빨강 = 실패·부적합, 주황 = 아직 안 함·처리 중", style="Hint.TLabel").pack(side=tk.RIGHT)
+        self.sel_send = ttk.Button(btn, text="이 케이스 1건 보내 보기", command=self.data_try_case)
+        self.sel_send.pack(side=tk.LEFT, padx=12)
+
+    def open_table(self, sheet, filt=""):
+        self.v_sheet.set(sheet)
+        self.v_filter.set(filt)
+        self.show_page("data")
+
+    def data_load(self, keep_scroll=False):
+        sheet = self.v_sheet.get()
+        self.data_help.configure(text=SHEET_HELP.get(sheet, ""))
+        cols, rows = self.db.rows(sheet)
+        f = self.v_filter.get().strip().lower()
+        if f:
+            rows = [r for r in rows if any(f in str(v).lower() for k, v in r.items() if k != "_row" and v is not None)]
+        widths = {"TC ID": 130, "인터페이스 ID": 110, "테스트 내용": 260, "요청 데이터": 240, "실제 결과": 240, "결함 내용": 300,
+                  "관찰 내용·병목": 300, "관찰 내용": 300, "인터페이스명": 160}
+        self.grid_data.load(cols, rows, widths, row_tag)
+        total = self.db.count(sheet)
+        self.lbl_count.configure(text=f"{len(rows)}줄 표시 / 전체 {total}줄")
+        if sheet == DB.SHEET_CASES:
+            self.sel_send.pack(side=tk.LEFT, padx=12)
+        else:
+            self.sel_send.pack_forget()
+        self._settings_box(sheet)
+
+    def _settings_box(self, sheet):
+        for w in self.set_box.winfo_children():
+            w.destroy()
+        items = self.db.settings(sheet)
+        if not items:
+            self.set_box.pack_forget()
+            return
+        self.set_box.pack(fill=tk.X, pady=(0, 6), before=self.tools)
+        for i, (k, v) in enumerate(items):
+            ttk.Label(self.set_box, text=k).grid(row=i // 3, column=(i % 3) * 2, sticky="e", padx=(10, 4), pady=2)
+            var = tk.StringVar(value="" if v is None else str(v))
+            ent = ttk.Entry(self.set_box, textvariable=var, width=18)
+            ent.grid(row=i // 3, column=(i % 3) * 2 + 1, sticky="w")
+            ent.bind("<FocusOut>", lambda e, k=k, var=var: self._save_setting(sheet, k, var.get()))
+            ent.bind("<Return>", lambda e, k=k, var=var: self._save_setting(sheet, k, var.get()))
+
+    def _save_setting(self, sheet, k, v):
+        old = dict(self.db.settings(sheet)).get(k)
+        val = DB.num(v, v) if v.strip() else None
+        if isinstance(val, float) and val.is_integer():
+            val = int(val)
+        if str(old) != str(val):
+            self.db.set_setting(sheet, k, val)
+            self.refresh_summary()
+            self.data_load(keep_scroll=True)
+            self.log("GUI", f"기준값 저장: {FRIENDLY[sheet]} {k} = {val}")
+
+    def _readonly_cols(self, sheet):
+        return set(DB.SHEETS[sheet][2])
+
+    def _check_row(self, sheet, vals, rowid):
+        key = DB.SHEETS[sheet][0]
+        if not vals.get(key):
+            return f"'{key}'는 꼭 채워야 합니다"
+        if self.db.key_exists(sheet, vals[key], rowid):
+            return f"'{vals[key]}'는 이미 있는 {key}입니다"
+        if vals.get("요청 데이터"):
+            try:
+                json.loads(vals["요청 데이터"])
+            except ValueError as e:
+                return f"요청 데이터가 JSON 형식이 아닙니다: {e}  예) {{\"amount\": 10000}}"
+        return None
+
+    def _dialog(self, sheet, rowid, values, title):
+        cols = self.db.columns(sheet)
+
+        def save(vals):
+            err = self._check_row(sheet, vals, rowid)
+            if err:
+                return err
+            for c in self._readonly_cols(sheet):
+                vals.pop(c, None)
+            self.db.save_row(sheet, rowid, vals)
+            self.refresh_summary()
+            self.data_load()
+            return None
+        RowDialog(self, title, cols, values, save, readonly=self._readonly_cols(sheet), fam=self.fam)
+
+    def data_add(self):
+        sheet = self.v_sheet.get()
+        key = DB.SHEETS[sheet][0]
+        init = {key: self._next_id(sheet)}
+        if sheet == DB.SHEET_CASES:
+            init.update({"테스트 단계": "연계", "수행 결과": "미수행", "시나리오 유형": "정상", "기대 응답코드": "00"})
+        if sheet == DB.SHEET_DEFECTS:
+            init.update({"상태": "등록", "등록일": dt.date.today().isoformat(), "등급": "보통"})
+        self._dialog(sheet, None, init, f"{FRIENDLY[sheet]} – 새 줄")
+
+    def _next_id(self, sheet):
+        key = DB.SHEETS[sheet][0]
+        ids = [str(r[key]) for r in self.db.rows(sheet)[1] if r.get(key)]
+        if not ids:
+            return {"인터페이스목록": "IF-FEP-001", "테스트케이스": "TC-001", "결함관리대장": f"DEF-{dt.date.today():%Y%m%d}-001",
+                    "성능테스트": "PT-01", "장애복구테스트": "DR-01"}[sheet]
+        last = ids[-1]
+        m = re.search(r"(\d+)(\D*)$", last)
+        if not m:
+            return last + "-2"
+        n = str(int(m.group(1)) + 1).zfill(len(m.group(1)))
+        cand = last[:m.start(1)] + n + m.group(2)
+        return cand if cand not in ids else cand + "-1"
+
+    def data_edit(self):
+        sel = self.grid_data.selected()
+        if not sel:
+            messagebox.showinfo("고치기", "고칠 줄을 먼저 누르세요.")
+            return
+        sheet = self.v_sheet.get()
+        self._dialog(sheet, sel[0], self.db.get_row(sheet, sel[0]), f"{FRIENDLY[sheet]} – 고치기")
+
+    def data_copy(self):
+        sel = self.grid_data.selected()
+        if not sel:
+            messagebox.showinfo("복사", "복사할 줄을 먼저 누르세요.")
+            return
+        sheet = self.v_sheet.get()
+        vals = self.db.get_row(sheet, sel[0])
+        vals[DB.SHEETS[sheet][0]] = self._next_id(sheet)
+        for c in ("수행 결과", "실제 결과", "결함 ID", "수행자", "수행일", "측정 TPS", "평균 응답 (ms)", "95% 응답 (ms)", "오류율", "CPU 최대",
+                  "판정", "대사 결과", "장애 시점 거래 수", "상태 확정 건수", "상태 불명 건수", "중복 처리 건수", "유실 건수", "절체·복구 시간 (초)"):
+            if c in vals:
+                vals[c] = "미수행" if c == "수행 결과" else None
+        self._dialog(sheet, None, vals, f"{FRIENDLY[sheet]} – 복사해서 추가")
+
+    def data_delete(self):
+        sel = self.grid_data.selected()
+        if not sel:
+            return
+        sheet = self.v_sheet.get()
+        if messagebox.askyesno("삭제", f"{FRIENDLY[sheet]}에서 {len(sel)}줄을 지울까요?\n(지우기 전에 DB 백업을 만듭니다)"):
+            b = self.db.backup()
+            self.db.delete_rows(sheet, sel)
+            self.log("GUI", f"{len(sel)}줄 삭제, 백업: {b}")
+            self.refresh_summary()
+            self.data_load()
+
+    def data_try_case(self):
+        sel = self.grid_data.selected()
+        if not sel:
+            messagebox.showinfo("1건 보내기", "보낼 케이스 줄을 먼저 누르세요.")
+            return
+        r = self.db.get_row(DB.SHEET_CASES, sel[0])
+        try:
+            data = json.loads(r.get("요청 데이터") or "{}")
+        except ValueError:
+            data = {}
+        self.v_if.set(str(r.get("인터페이스 ID") or ""))
+        self.show_page("single")
+        self._single_reload(prefill={k: v for k, v in data.items() if not k.startswith("_")})
+        self.single_verdict.configure(text=f"{r.get('TC ID')}: 기대 응답코드 {r.get('기대 응답코드') or '00'}", fg=COLORS["primary_d"])
+
+    def excel_import(self):
+        p = filedialog.askopenfilename(title="가져올 엑셀 파일", filetypes=[("엑셀", "*.xlsx")], initialdir=str(ROOT / "samples"))
+        if not p:
+            return
+        merge = messagebox.askyesnocancel("가져오기 방식", "기존 데이터를 지우고 엑셀 내용으로 바꿀까요?\n\n"
+                                                    "예 = 바꾸기 (지금 DB 내용은 백업 후 지움)\n아니요 = 합치기 (같은 ID만 엑셀 값으로 고침)")
+        if merge is None:
+            return
+        b = self.db.backup()
+        try:
+            n = self.db.import_excel(p, replace=merge, log=lambda m: self.log("가져오기", m))
+        except Exception as e:
+            messagebox.showerror("가져오기 실패", f"{type(e).__name__}: {e}")
+            return
+        self.log("GUI", f"엑셀 가져오기 완료 (백업 {b}): {n}")
+        self.refresh_summary()
+        self.data_load()
+        messagebox.showinfo("가져오기 완료", "\n".join(f"{FRIENDLY[k]}: {v}줄" for k, v in n.items()))
+
+    def excel_export(self):
+        p = filedialog.asksaveasfilename(title="엑셀로 내보내기", defaultextension=".xlsx", filetypes=[("엑셀", "*.xlsx")],
+                                         initialfile=f"테스트결과_{dt.date.today():%Y%m%d}.xlsx", initialdir=str(ROOT))
+        if not p:
+            return
+        try:
+            self.db.export_excel(p)
+        except Exception as e:
+            messagebox.showerror("내보내기 실패", f"{type(e).__name__}: {e}\n(같은 파일이 Excel에 열려 있으면 닫고 다시 하세요)")
+            return
+        self.log("GUI", f"엑셀 저장: {p}")
+        if messagebox.askyesno("내보내기 완료", f"저장했습니다:\n{p}\n\n지금 열어 볼까요?"):
+            self.open_path(p)
+
+    def load_sample(self):
+        if self.db.count(DB.SHEET_CASES) and not messagebox.askyesno("예시 데이터", "지금 데이터를 백업하고 예시 데이터로 바꿀까요?"):
+            return
+        self.db.backup()
+        self.db.import_excel(str(SAMPLE_XLSX), log=lambda m: self.log("가져오기", m))
+        self.refresh_summary()
+
+    def db_open_other(self):
+        p = filedialog.askopenfilename(title="테스트 DB 열기 (없는 이름을 쓰면 새로 만듦)", filetypes=[("테스트 DB", "*.db")], initialdir=str(ROOT))
+        if p:
+            self._open_db(p)
+            self.st.set("server", (self.db.servers() or [None])[0])
+            self._fill_server_combo()
+            self.refresh_summary()
+            self.data_load()
+
+    # ================================================================== 🖥 서버
+    def _page_server(self, p):
+        self.page_title(p, "서버", "테스트할 상대 서버를 등록·선택하고 켜고 끕니다. 위쪽 '테스트 대상 서버'에서 고른 서버로 모든 테스트가 갑니다.", "tab_server")
+        nb = ttk.Notebook(p)
+        nb.pack(fill=tk.BOTH, expand=True)
+        self.srv_nb = nb
+        p = ttk.Frame(nb, padding=10)
+        adv_tab = ttk.Frame(nb, padding=10)
+        nb.add(p, text="서버 목록·상태")
+        nb.add(adv_tab, text="장애 만들기·동시 발사 (고급)")
+        self.srv_adv_tab = adv_tab
+        top = ttk.Frame(p)
+        top.pack(fill=tk.X)
+        self.grid_srv = Grid(top, self.fam, height=5)
+        self.grid_srv.pack(fill=tk.X)
+        self.grid_srv.tree.bind("<Double-1>", lambda e: self.srv_edit())
+        b = ttk.Frame(p)
+        b.pack(fill=tk.X, pady=6)
+        ttk.Button(b, text="이 서버로 테스트", style="Primary.TButton", command=self.srv_use).pack(side=tk.LEFT)
+        ttk.Button(b, text="＋ 서버 등록", command=self.srv_add).pack(side=tk.LEFT, padx=6)
+        ttk.Button(b, text="✎ 고치기", command=self.srv_edit).pack(side=tk.LEFT)
+        ttk.Button(b, text="🗑 삭제", command=self.srv_delete).pack(side=tk.LEFT, padx=6)
+
+        cur = ttk.LabelFrame(p, text="지금 대상 서버", style="Card.TLabelframe")
+        cur.pack(fill=tk.X, pady=6)
+        row = ttk.Frame(cur)
+        row.pack(fill=tk.X)
+        self.lbl_cur_srv = ttk.Label(row, text="", font=(self.fam, 12, "bold"))
+        self.lbl_cur_srv.pack(side=tk.LEFT)
+        ttk.Button(row, text="■ 끄기", style="Danger.TButton", command=self.stop_server).pack(side=tk.RIGHT)
+        ttk.Button(row, text="▶ 켜기", style="Good.TButton", command=self.start_server).pack(side=tk.RIGHT, padx=6)
+        self.advanced(ttk.Button(row, text="도커 로그", command=lambda: self.run_cmd("docker", ["docker", "compose", "logs", "--tail", "100"], SERVER_DIR)),
+                      side=tk.RIGHT)
+        self.advanced(ttk.Button(row, text="jar 빌드", command=lambda: self.run_cmd("maven", ["mvn.cmd" if WIN else "mvn", "-B", "package", "-DskipTests"], SERVER_DIR)),
+                      side=tk.RIGHT, padx=6)
+        self.port_grid = ttk.Frame(cur)
+        self.port_grid.pack(fill=tk.X, pady=(8, 0))
+        self.port_rows = {}
+        for i, (col, name, _, desc) in enumerate(PORT_ROLES):
+            ttk.Label(self.port_grid, text=name, width=11, font=(self.fam, 11, "bold")).grid(row=i, column=0, sticky="w")
+            pl = ttk.Label(self.port_grid, text="", width=7)
+            pl.grid(row=i, column=1, sticky="w")
+            lb = tk.Label(self.port_grid, text="", width=7, bg=COLORS["off"], fg="white", font=(self.fam, 10, "bold"))
+            lb.grid(row=i, column=2, padx=6, pady=1)
+            ttk.Label(self.port_grid, text=desc, style="Hint.TLabel", width=28).grid(row=i, column=3, sticky="w")
+            info = ttk.Label(self.port_grid, text="")
             info.grid(row=i, column=4, sticky="w")
-            self.st_labels[port] = (lb, info)
+            self.port_rows[name] = (pl, lb, info)
+        self.st.on("ports", lambda k, v: self._show_ports())
 
-        tips = ttk.LabelFrame(t, text="처음이라면 이 순서로", style="Card.TLabelframe")
-        tips.pack(fill=tk.X)
-        steps = ["① 서버 시작 → 포트 초록 확인", "④ 단건 전송으로 1건 보내 보기", "③ '2 기능' 실행 → 엑셀에 결과",
-                 "③ '3 성능', '4 장애·복구'", "⑤ 보고서·로그 확인, 실패는 결함으로"]
-        for i, s in enumerate(steps):
-            tk.Label(tips, text=s, bg=COLORS["banner"], fg=COLORS["primary_d"], font=(self.fam, 11, "bold"), padx=8, pady=6,
-                     wraplength=170).grid(row=0, column=i * 2, sticky="nsew")
-            if i < len(steps) - 1:
-                ttk.Label(tips, text="→", font=(self.fam, 13, "bold")).grid(row=0, column=i * 2 + 1, padx=4)
+        p = adv_tab
+        fault = ttk.LabelFrame(p, text="장애 일부러 만들기 – 연습이 끝나면 NORMAL을 꼭 누르세요", style="Card.TLabelframe")
+        fault.pack(fill=tk.X, pady=6)
+        self.v_delay = tk.StringVar(value="3000")
+        for col, (title, role, cmds) in enumerate((("FEP 쪽", "관리 포트", FEP_CMDS), ("가상 기관 쪽", "기관 관리 포트", INST_CMDS))):
+            lf = ttk.Frame(fault)
+            lf.grid(row=0, column=col, sticky="nw", padx=(0, 30))
+            ttk.Label(lf, text=title, font=(self.fam, 11, "bold")).grid(row=0, column=0, columnspan=4, sticky="w")
+            for i, c in enumerate(cmds + ["DELAY"]):
+                style = "Good.TButton" if c == "NORMAL" else ("Danger.TButton" if c in ("BUGDUP", "RACEDUP") else "TButton")
+                bt = ttk.Button(lf, text=c, width=11, style=style,
+                                command=(lambda c=c, r=role: self.admin(r, c)) if c != "DELAY" else
+                                (lambda r=role: self.admin(r, f"DELAY {self.v_delay.get()}")))
+                bt.grid(row=1 + i // 3, column=i % 3, padx=2, pady=2, sticky="w")
+                tip(bt, CMD_HELP.get(c, "입력한 ms만큼 응답을 늦게 줌 = 상대가 느려짐"))
+        d = ttk.Frame(fault)
+        d.grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ttk.Label(d, text="DELAY 시간(ms)").pack(side=tk.LEFT)
+        ttk.Entry(d, textvariable=self.v_delay, width=7).pack(side=tk.LEFT, padx=4)
+        self.fault_result = tk.Label(d, text="", fg=COLORS["primary_d"], font=(self.fam, 11, "bold"))
+        self.fault_result.pack(side=tk.LEFT, padx=12)
+        burst = ttk.LabelFrame(p, text="같은 거래 동시 발사 – 같은 거래번호로 N건을 한순간에 보내 이중 승인을 찾음", style="Card.TLabelframe")
+        burst.pack(fill=tk.X, pady=6)
+        self.v_bif, self.v_bn, self.v_bdata = tk.StringVar(value="IF-FEP-001"), tk.StringVar(value="30"), tk.StringVar(value='{"amount": 10000}')
+        for lbl, var, w in (("인터페이스", self.v_bif, 12), ("건수", self.v_bn, 4), ("요청 데이터", self.v_bdata, 22)):
+            ttk.Label(burst, text=lbl).pack(side=tk.LEFT)
+            ttk.Entry(burst, textvariable=var, width=w).pack(side=tk.LEFT, padx=(4, 10))
+        ttk.Button(burst, text="발사", style="Primary.TButton", command=self.run_burst).pack(side=tk.LEFT)
+        ttk.Label(burst, text="  예) FEP RACEDUP을 누른 뒤 발사 → 원장이 여러 건 = 결함", style="Hint.TLabel").pack(side=tk.LEFT)
+
+    def srv_list_load(self):
+        rows = self.db.servers()
+        cur = (self.st.get("server") or {}).get("이름")
+        for r in rows:
+            r["선택"] = "◀ 대상" if r["이름"] == cur else ""
+        self.grid_srv.load(["선택"] + DB.SERVER_COLS[:8] + ["설정 파일"], rows,
+                           {"선택": 60, "이름": 170, "종류": 170, "호스트": 110, "설정 파일": 220}, lambda r: "ok" if r["선택"] else "")
+        self._show_ports()
+
+    def _srv_dialog(self, rowid, vals):
+        def save(v):
+            if not v.get("이름"):
+                return "이름을 채우세요"
+            if any(s["이름"] == v["이름"] and s["_row"] != rowid for s in self.db.servers()):
+                return "같은 이름의 서버가 있습니다"
+            if v.get("종류") not in DB.SERVER_KINDS:
+                return "종류를 목록에서 고르세요"
+            for k in DB.DEFAULT_PORTS:
+                if v.get(k) and not str(v[k]).isdigit():
+                    return f"{k}는 숫자여야 합니다"
+            if not (ROOT / (v.get("설정 파일") or "")).exists() and not Path(v.get("설정 파일") or "").exists():
+                return "설정 파일을 찾을 수 없습니다 (예: config.sample-server.yaml)"
+            old = self.db.save_server(rowid, v)
+            cur = self.st.get("server") or {}
+            if rowid is not None and cur.get("_row") == rowid:
+                self.st.set("server", next(s for s in self.db.servers() if s["_row"] == old))
+            self._fill_server_combo()
+            self.srv_list_load()
+            return None
+        helps = {"종류": " / ".join(DB.SERVER_KINDS), "호스트": "서버 PC 주소. 이 PC면 127.0.0.1",
+                 "FEP 포트": "TCP 전문을 받는 포트", "관리 포트": "장애 주입 명령 포트 (없으면 비움)", "HTTP 포트": "EAI·원장 조회 HTTP 포트",
+                 "기관 포트": "가상 기관 포트 (없으면 비움)", "기관 관리 포트": "가상 기관 장애 주입 포트 (없으면 비움)",
+                 "설정 파일": "전문 형식·인터페이스·장애 시나리오가 적힌 파일. 설정 파일 안의 127.0.0.1과 기본 포트가 위 값으로 바뀌어 쓰입니다"}
+        from metatest import gui_common as G
+        RowDialog(self, "서버", DB.SERVER_COLS, vals, save, fam=self.fam, help_map={**G.COL_HELP, **helps})
+
+    def srv_add(self):
+        self._srv_dialog(None, {"이름": "새 서버", "종류": DB.SERVER_KINDS[3], "호스트": "10.0.0.1", **DB.DEFAULT_PORTS,
+                                "설정 파일": "config.sample-server.yaml"})
+
+    def srv_edit(self):
+        sel = self.grid_srv.selected()
+        if sel:
+            self._srv_dialog(sel[0], next(s for s in self.db.servers() if s["_row"] == sel[0]))
+
+    def srv_delete(self):
+        sel = self.grid_srv.selected()
+        if sel and messagebox.askyesno("삭제", "선택한 서버를 목록에서 지울까요? (서버 자체는 그대로입니다)"):
+            self.db.delete_server(sel[0])
+            if (self.st.get("server") or {}).get("_row") == sel[0]:
+                self.st.set("server", (self.db.servers() or [None])[0])
+            self._fill_server_combo()
+            self.srv_list_load()
+
+    def srv_use(self):
+        sel = self.grid_srv.selected()
+        if sel:
+            self.select_server(next(s["이름"] for s in self.db.servers() if s["_row"] == sel[0]))
+
+    def select_server(self, name):
+        srv = self.db.server(name)
+        if srv:
+            self.st.set("server", srv)
+
+    def _on_server_changed(self):
+        srv = self.st.get("server") or {}
+        self._srv_snapshot = dict(srv)
+        self.srv_combo_var.set(srv.get("이름", ""))
+        self.st.set("ready", "확인 중")
+        self.lbl_cur_srv.configure(text=f"{srv.get('이름', '')}   ·   {srv.get('종류', '')}   ·   {srv.get('호스트', '')}   ·   설정 {srv.get('설정 파일', '')}")
+        self.srv_list_load()
+        self._save_settings()
+        self._fill_if_list()
+        self._single_reload()
+        self.log("GUI", f"테스트 대상 서버: {srv.get('이름')}")
 
     def _status_loop(self):
         while True:
-            host = self.host.strip() or "127.0.0.1"
+            srv = dict(self._srv_snapshot)
+            host = str(srv.get("호스트") or "127.0.0.1")
             res = {}
-            for _, port, is_admin, _ in ENDPOINTS:
+            for col, name, is_admin, _ in PORT_ROLES:
+                port = srv.get(col)
+                if port in (None, ""):
+                    continue
                 up = port_open(host, port)
                 info = ""
                 if up and is_admin:
@@ -536,39 +1134,42 @@ class App(tk.Tk):
                         info = admin_send(host, port, "STATUS", 2)
                     except OSError as e:
                         info = str(e)
-                res[port] = (up, info)
-            self.ui(lambda r=res: self._show_status(r))
+                res[name] = (up, info)
+            n_up = sum(u for u, _ in res.values())
+            ready = "준비 완료" if res and n_up == len(res) else ("꺼짐" if n_up == 0 else f"일부만 켜짐 {n_up}/{len(res)}")
+            if srv.get("이름") == (self._srv_snapshot or {}).get("이름"):
+                self.ui(lambda r=res, rd=ready: (self.st.set("ports", r), self.st.set("ready", rd)))
             time.sleep(3)
 
-    def _show_status(self, res):
-        for port, (up, info) in res.items():
-            lb, il = self.st_labels[port]
-            warn = bool(up and info and ("mode=NORMAL" not in info or "delay=0ms" not in info))
-            lb.configure(text="열림" if up else "닫힘", bg=(COLORS["warn"] if warn else COLORS["good"]) if up else COLORS["off"])
-            il.configure(text=info + ("   ← 장애 주입 중 (NORMAL로 되돌리기)" if warn else ""),
-                         foreground=COLORS["warn"] if warn else COLORS["ink"])
-        need = [9100, 9101, 9102] + ([9200, 9201] if self.v_mode.get() != MODES[2] else [])
-        n_up = sum(res[p][0] for p in need)
-        if n_up == len(need):
-            self.lbl_ready.configure(text="● 서버 준비 완료", fg=COLORS["good"])
-        elif n_up == 0:
-            self.lbl_ready.configure(text="● 서버 꺼짐", fg=COLORS["muted"])
-        else:
-            self.lbl_ready.configure(text=f"● 일부만 열림 ({n_up}/{len(need)})", fg=COLORS["warn"])
+    def _show_ports(self):
+        srv = self.st.get("server") or {}
+        ports = self.st.get("ports") or {}
+        for col, name, _, _ in PORT_ROLES:
+            pl, lb, info = self.port_rows[name]
+            p = srv.get(col)
+            pl.configure(text=f":{p}" if p else "-")
+            up, inf = ports.get(name, (None, ""))
+            warn = bool(up and inf and ("mode=NORMAL" not in inf or "delay=0ms" not in inf))
+            lb.configure(text="없음" if not p else ("열림" if up else "닫힘"),
+                         bg=COLORS["off"] if not up else (COLORS["warn"] if warn else COLORS["good"]))
+            info.configure(text=(inf + ("   ← 장애 주입 중" if warn else "")) if up else "", foreground=COLORS["warn"] if warn else COLORS["ink"])
 
-    def start_servers(self):
-        self._save_settings()
-        mode = self.v_mode.get()
-        if mode == MODES[0]:
+    def start_server(self):
+        srv = self.st.get("server") or {}
+        kind = srv.get("종류")
+        self.toggle_console(True)
+        if kind == DB.SERVER_KINDS[0]:
             self.bg(self._start_local)
-        elif mode == MODES[1]:
+        elif kind == DB.SERVER_KINDS[1]:
             self.run_cmd("docker", ["docker", "compose", "up", "-d", "--build"], SERVER_DIR)
-        else:
-            if "simulate" in self.servers and self.servers["simulate"].alive():
+        elif kind == DB.SERVER_KINDS[2]:
+            if "모의서버" in self.servers_running and self.servers_running["모의서버"].alive():
                 self.log("GUI", "모의 서버가 이미 실행 중입니다")
                 return
-            self.servers["simulate"] = Proc("모의서버", [sys.executable, "-m", "metatest", "simulate", "-c", self.v_cfg.get()],
-                                            ROOT, self.out_q)
+            self.servers_running["모의서버"] = Proc("모의서버", [sys.executable, "-m", "metatest", "simulate", "-c", str(self.cfg_path()),
+                                                          "--db", self.db.path, "--server", srv["이름"]], ROOT, self.out_q)
+        else:
+            messagebox.showinfo("외부 서버", "외부 서버는 이 프로그램에서 켜지 않습니다. 서버 담당자에게 기동을 요청하세요.")
 
     def _find_jar(self):
         if JAR.exists():
@@ -577,55 +1178,43 @@ class App(tk.Tk):
         if alt.exists():
             JAR.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(alt, JAR)
-            self.log("GUI", f"{alt} → {JAR} 복사")
             return True
         return False
 
-    def _java(self):
-        jh = os.environ.get("JAVA_HOME")
-        if jh and (Path(jh) / "bin" / ("java.exe" if WIN else "java")).exists():
-            return str(Path(jh) / "bin" / "java")
-        return "java"
-
     def _start_local(self):
         if not self._find_jar():
-            self.log("GUI", "jar가 없습니다. 'jar 빌드'를 누르거나 sample-fep-server.jar 를 sample-server/target/ 에 복사하세요")
+            self.log("GUI", "jar가 없습니다. sample-fep-server.jar 를 sample-server/target/ 에 복사하거나 고급 모드의 'jar 빌드'를 누르세요")
             return
-        host = "127.0.0.1"
-        java = [self._java(), "-Dfile.encoding=UTF-8", "-Dstdout.encoding=UTF-8", "-jar", str(JAR)]
+        jh = os.environ.get("JAVA_HOME")
+        java = str(Path(jh) / "bin" / "java") if jh and (Path(jh) / "bin" / ("java.exe" if WIN else "java")).exists() else "java"
+        cmd = [java, "-Dfile.encoding=UTF-8", "-Dstdout.encoding=UTF-8", "-jar", str(JAR)]
         for name, args, port in (("기관", ["--spring.profiles.active=institution"], 9200), ("FEP", [], 9100)):
-            if port_open(host, port):
-                self.log("GUI", f"{name}: 포트 {port}가 이미 열려 있어 건너뜀 (다른 서버가 실행 중인지 확인)")
+            if port_open("127.0.0.1", port):
+                self.log("GUI", f"{name}: 포트 {port}가 이미 열려 있어 건너뜀")
                 continue
             try:
-                self.servers[name] = Proc(name, java + args, SERVER_DIR, self.out_q)
+                self.servers_running[name] = Proc(name, cmd + args, SERVER_DIR, self.out_q)
             except FileNotFoundError:
-                self.log("GUI", "java 실행 파일을 찾지 못했습니다. Java 21을 설치하고 PATH 또는 JAVA_HOME을 설정하세요")
+                self.log("GUI", "java를 찾지 못했습니다. Java 21을 설치하고 PATH 또는 JAVA_HOME을 설정하세요")
                 return
-            self.log("GUI", f"{name} 시작 중… (포트 {port} 대기)")
+            self.log("GUI", f"{name} 켜는 중… (포트 {port})")
             for _ in range(60):
-                if port_open(host, port):
+                if port_open("127.0.0.1", port):
                     self.log("GUI", f"{name} 기동 완료 (포트 {port})")
                     break
-                if not self.servers[name].alive():
+                if not self.servers_running[name].alive():
                     self.log("GUI", f"{name} 기동 실패: 위 출력 확인")
                     return
                 time.sleep(0.5)
 
-    def stop_servers(self):
-        if self.v_mode.get() == MODES[1]:
+    def stop_server(self):
+        if (self.st.get("server") or {}).get("종류") == DB.SERVER_KINDS[1]:
             self.run_cmd("docker", ["docker", "compose", "down"], SERVER_DIR)
-        for name, p in list(self.servers.items()):
+        for name, p in list(self.servers_running.items()):
             if p.alive():
-                self.log("GUI", f"{name} 중지")
+                self.log("GUI", f"{name} 끄는 중")
                 self.bg(p.stop)
-        self.servers = {k: v for k, v in self.servers.items() if v.alive()}
-
-    def docker_logs(self):
-        self.run_cmd("docker", ["docker", "compose", "logs", "--tail", "100"], SERVER_DIR)
-
-    def build_jar(self):
-        self.run_cmd("maven", ["mvn.cmd" if WIN else "mvn", "-B", "package", "-DskipTests"], SERVER_DIR)
+        self.servers_running = {k: v for k, v in self.servers_running.items() if v.alive()}
 
     def run_cmd(self, name, args, cwd, on_exit=None):
         try:
@@ -633,193 +1222,41 @@ class App(tk.Tk):
         except FileNotFoundError:
             self.log("GUI", f"'{args[0]}' 명령을 찾을 수 없습니다 (설치·PATH 확인)")
 
-    # ------------------------------------------------------------------ ② 장애 주입
-    def _tab_fault(self):
-        t = ttk.Frame(self.nb, padding=12)
-        self.nb.add(t, text="② 장애·결함 주입")
-        self.banner(t, "② 장애 일부러 만들기", "버튼으로 회선 단절·무응답·지연 같은 장애를 만들고, 거래를 잃거나 두 번 처리하지 않는지 봅니다. "
-                    "연습이 끝나면 NORMAL을 꼭 누르세요.", "tab_fault")
-        body = ttk.Frame(t)
-        body.pack(fill=tk.BOTH, expand=True)
-        self.v_delay = tk.StringVar(value="3000")
-        for col, (title, port, cmds) in enumerate((("FEP 쪽 (관리 포트 9101)", 9101, FEP_CMDS),
-                                                   ("가상 대외기관 쪽 (관리 포트 9201)", 9201, INST_CMDS))):
-            lf = ttk.LabelFrame(body, text=title, style="Card.TLabelframe")
-            lf.grid(row=0, column=col, sticky="nsew", padx=6)
-            for i, c in enumerate(cmds):
-                style = "Good.TButton" if c == "NORMAL" else ("Danger.TButton" if c in ("BUGDUP", "RACEDUP") else "TButton")
-                ttk.Button(lf, text=c, width=12, style=style, command=lambda c=c, p=port: self.admin(p, c)
-                           ).grid(row=i, column=0, sticky="w", pady=2)
-                ttk.Label(lf, text=CMD_HELP[c]).grid(row=i, column=1, sticky="w", padx=8)
-            r = len(cmds)
-            ttk.Button(lf, text="DELAY", width=12, command=lambda p=port: self.admin(p, f"DELAY {self.v_delay.get()}")
-                       ).grid(row=r, column=0, sticky="w", pady=2)
-            fr = ttk.Frame(lf)
-            fr.grid(row=r, column=1, sticky="w", padx=8)
-            ttk.Entry(fr, textvariable=self.v_delay, width=7).pack(side=tk.LEFT)
-            ttk.Label(fr, text="ms 만큼 응답을 늦게 줌 = 상대가 느려짐").pack(side=tk.LEFT, padx=4)
-        body.columnconfigure(0, weight=1)
-        body.columnconfigure(1, weight=1)
-        self.fault_result = tk.Label(t, text="", fg=COLORS["primary_d"], font=(self.fam, 12, "bold"), anchor="w")
-        self.fault_result.pack(fill=tk.X, pady=8)
-        ex = ttk.LabelFrame(t, text="연습 예시", style="Card.TLabelframe")
-        ex.pack(fill=tk.X)
-        ttk.Label(ex, justify=tk.LEFT, text=(
-            "· FEP RACEDUP → ③ '동시 발사' → 응답은 정상인데 원장이 30건 (BURST_DOUBLE) → 응답만 보면 놓치는 결함\n"
-            "· 기관 BLACKHOLE → ④ 단건 전송 → 5초 뒤 68, 원장 UNKNOWN → 기관 NORMAL → 약 15초 뒤 재조회 배치가 확정\n"
-            "· FEP DROPREPLY → ④ 단건 전송(CONN_ERROR) → FEP NORMAL → '이 거래 재전송'으로 원거래 결과 확인\n"
-            "· 파이썬 모의 서버는 FEP 관리(9101)만 있습니다.")).pack(anchor="w")
-
-    def admin(self, port, command):
-        host = self.v_host.get().strip() or "127.0.0.1"
+    def admin(self, role, command):
+        srv = self.st.get("server") or {}
+        port, host = srv.get(role), str(srv.get("호스트") or "127.0.0.1")
+        if not port:
+            messagebox.showinfo("장애 주입", f"이 서버에는 {role}가 없습니다.")
+            return
 
         def work():
             try:
                 r = admin_send(host, port, command)
                 ok = r.startswith("OK")
             except OSError as e:
-                r, ok = f"연결 실패: {e} (서버가 떠 있는지 ① 탭에서 확인)", False
+                r, ok = f"연결 실패: {e}", False
             self.log("관리", f"{host}:{port} {command} → {r}")
-            self.ui(lambda: self.fault_result.configure(text=f"{'✔' if ok else '✖'} {port} {command} → {r}",
+            self.ui(lambda: self.fault_result.configure(text=f"{'✔' if ok else '✖'} {command} → {r[:80]}",
                                                         fg=COLORS["primary_d"] if ok else COLORS["bad"]))
         self.bg(work)
 
-    # ------------------------------------------------------------------ ③ 테스트 실행
-    def _tab_test(self):
-        t = ttk.Frame(self.nb, padding=12)
-        self.nb.add(t, text="③ 테스트 실행")
-        self.banner(t, "③ 테스트 자동 실행", "테스트 엑셀의 케이스·시나리오를 자동으로 수행하고 결과를 같은 엑셀에 채웁니다. "
-                    "실행 중에는 그 엑셀을 Excel에서 닫아 두세요.", "tab_test")
-        steps = ttk.LabelFrame(t, text="엑셀 기반 단계 (번호 순서대로 하는 것이 기본)", style="Card.TLabelframe")
-        steps.pack(fill=tk.X)
-        defs = (("generate", "1 케이스 생성", "인터페이스목록을 보고 표준 테스트 케이스를 테스트케이스 시트에 추가", "TButton"),
-                ("functional", "2 기능 테스트", "케이스를 한 건씩 보내 기대 응답코드와 비교. 실패는 결함관리대장에 자동 등록", "Primary.TButton"),
-                ("performance", "3 성능 테스트", "거래량을 늘려 TPS·응답시간·오류율 측정 (성능테스트 시트)", "Primary.TButton"),
-                ("failover", "4 장애·복구", "부하 중 장애를 넣고 복구 후 거래 유실·중복이 없는지 원장 대사 (장애복구테스트 시트)", "Primary.TButton"),
-                ("all", "전체 (1~4)", "1부터 4까지 차례로", "TButton"))
-        for i, (cmd, label, tiptext, style) in enumerate(defs):
-            self.tip(ttk.Button(steps, text=label, width=14, style=style, command=lambda c=cmd: self.run_test(c)), tiptext
-                     ).grid(row=0, column=i, padx=4)
-        opt = ttk.Frame(steps)
-        opt.grid(row=1, column=0, columnspan=5, sticky="w", pady=(10, 0))
-        self.v_scale = tk.StringVar(value="0.005")
-        self.v_only = tk.StringVar()
-        self.v_pending = tk.BooleanVar()
-        ttk.Label(opt, text="성능 시간 배율").pack(side=tk.LEFT)
-        self.tip(ttk.Entry(opt, textvariable=self.v_scale, width=7),
-                 "0.005 = 30분 시나리오를 9초로 줄여 '돌아가는지만' 확인. 실제 측정은 1").pack(side=tk.LEFT, padx=(4, 4))
-        ttk.Label(opt, text="(1 = 시트 시간 그대로)", style="Hint.TLabel").pack(side=tk.LEFT, padx=(0, 14))
-        ttk.Label(opt, text="특정 ID만").pack(side=tk.LEFT)
-        self.tip(ttk.Entry(opt, textvariable=self.v_only, width=26), "예) TC-FEP-001,TC-FEP-003 또는 PT-03. 비우면 전부"
-                 ).pack(side=tk.LEFT, padx=4)
-        self.tip(ttk.Checkbutton(opt, text="실패·미수행만", variable=self.v_pending),
-                 "이미 성공한 케이스는 건너뜀. 결함 수정 후 재검증할 때 사용").pack(side=tk.LEFT, padx=10)
-
-        row = ttk.Frame(t)
-        row.pack(fill=tk.X, pady=10)
-        b = ttk.LabelFrame(row, text="동일 거래 동시 발사 (이중 승인 찾기)", style="Card.TLabelframe")
-        b.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        self.v_bif = tk.StringVar(value="IF-FEP-001")
-        self.v_bn = tk.StringVar(value="30")
-        self.v_bdata = tk.StringVar(value='{"amount": 10000}')
-        for lbl, var, w in (("인터페이스", self.v_bif, 12), ("건수", self.v_bn, 4), ("요청 데이터", self.v_bdata, 22)):
-            ttk.Label(b, text=lbl).pack(side=tk.LEFT)
-            ttk.Entry(b, textvariable=var, width=w).pack(side=tk.LEFT, padx=(4, 10))
-        self.tip(ttk.Button(b, text="발사", style="Primary.TButton", command=self.run_burst),
-                 "같은 거래고유번호로 N건을 한순간에 보냄. 승인 1건만 되어야 정상(BURST_OK)").pack(side=tk.LEFT)
-        e = ttk.LabelFrame(row, text="부하 스크립트 생성", style="Card.TLabelframe")
-        e.pack(side=tk.LEFT, padx=(10, 0))
-        self.v_outdir = tk.StringVar(value="loadtest")
-        ttk.Entry(e, textvariable=self.v_outdir, width=12).pack(side=tk.LEFT, padx=4)
-        self.tip(ttk.Button(e, text="JMeter/k6 생성", command=lambda: self.run_test("export-load")),
-                 "성능팀 도구(JMeter .jmx, k6 .js)로 돌릴 스크립트를 만듦").pack(side=tk.LEFT)
-
-        c = ttk.LabelFrame(t, text="실행 상태와 결과 요약", style="Card.TLabelframe")
-        c.pack(fill=tk.X)
-        ttk.Button(c, text="■ 실행 중지", style="Danger.TButton", command=self.stop_test).pack(side=tk.LEFT)
-        self.test_state = tk.Label(c, text="대기 중", fg=COLORS["primary_d"], font=(self.fam, 12, "bold"))
-        self.test_state.pack(side=tk.LEFT, padx=12)
-        ttk.Button(c, text="결과 보고서 보기", command=lambda: (self.refresh_results(), self._show_latest_report())).pack(side=tk.RIGHT)
-        self.test_summary = tk.Label(c, text="", font=(self.fam, 13, "bold"), justify=tk.LEFT, anchor="w", wraplength=700)
-        self.test_summary.pack(side=tk.LEFT, fill=tk.X, expand=True)
-
-    def _watch_summary(self, src, line):
-        if not self.test_proc or src != self.test_proc.name:
-            return
-        m = re.search(r"합계: \{'성공': (\d+), '실패': (\d+), '건너뜀': (\d+)\}", line)
-        if m:
-            ok, ng, sk = map(int, m.groups())
-            self.test_summary.configure(text=f"기능: ✔ 성공 {ok}   ✖ 실패 {ng}   – 건너뜀 {sk}",
-                                        fg=COLORS["good"] if ng == 0 else COLORS["bad"])
-        elif "→ 구간" in line:
-            bad = re.search(r"(불명|중복|유실) [1-9]", line)
-            self.test_summary.configure(text="장애·복구: " + line.split("→", 1)[1].strip(), fg=COLORS["bad"] if bad else COLORS["good"])
-        elif re.search(r"→ [\d.]+TPS", line):
-            self.test_summary.configure(text="성능: " + line.split("→", 1)[1].strip(), fg=COLORS["ink"])
-        elif "이중 처리" in line:
-            self.test_summary.configure(text=line.strip(), fg=COLORS["bad"] if "의심" in line else COLORS["good"])
-
-    def _base(self, cmd):
-        return [sys.executable, "-m", "metatest", cmd, "-c", self.v_cfg.get()]
-
-    def run_test(self, cmd):
-        if self.test_proc and self.test_proc.alive():
-            messagebox.showinfo("실행 중", "이미 실행 중인 테스트가 있습니다. 끝나거나 중지한 뒤 실행하세요.")
-            return
-        self._save_settings()
-        if not Path(self.v_xlsx.get()).exists():
-            messagebox.showerror("엑셀 없음", f"테스트 엑셀 파일이 없습니다:\n{self.v_xlsx.get()}")
-            return
-        args = self._base(cmd) + ["-x", self.v_xlsx.get()]
-        if cmd in ("performance", "all") and self.v_scale.get().strip():
-            args += ["--scale", self.v_scale.get().strip()]
-        if self.v_only.get().strip() and cmd != "export-load":
-            args += ["--only", self.v_only.get().strip()]
-        if self.v_pending.get() and cmd in ("functional", "all"):
-            args.append("--pending")
-        if cmd == "export-load":
-            args += ["--out-dir", self.v_outdir.get()]
-        self._launch(cmd, args)
-
     def run_burst(self):
-        if self.test_proc and self.test_proc.alive():
-            messagebox.showinfo("실행 중", "이미 실행 중인 테스트가 있습니다.")
-            return
         try:
             json.loads(self.v_bdata.get())
         except ValueError as e:
-            messagebox.showerror("요청 데이터", f"JSON 형식 오류: {e}\n예) {{\"amount\": 10000}}")
+            messagebox.showerror("요청 데이터", f"JSON 형식 오류: {e}")
             return
-        self._launch("burst", self._base("burst") + ["--if", self.v_bif.get(), "-n", self.v_bn.get(), "--data", self.v_bdata.get()])
+        self.toggle_console(True)
+        self.run_job("burst", ["--if", self.v_bif.get(), "-n", self.v_bn.get(), "--data", self.v_bdata.get()])
 
-    def _launch(self, name, args):
-        self.log("GUI", "실행: " + " ".join(f'"{a}"' if " " in a else a for a in args[1:]))
-        self.test_state.configure(text=f"⏳ {name} 실행 중…", fg=COLORS["warn"])
-        self.test_summary.configure(text="")
-        t0 = time.time()
-
-        def done(p, code):
-            msg = f"{'✔' if code == 0 else '✖'} {name} 종료 ({time.time() - t0:.0f}초)"
-            self.ui(lambda: (self.test_state.configure(text=msg, fg=COLORS["good"] if code == 0 else COLORS["bad"]),
-                             self.refresh_results()))
-        self.test_proc = Proc(name, args, ROOT, self.out_q, done)
-
-    def stop_test(self):
-        if self.test_proc and self.test_proc.alive():
-            self.log("GUI", "테스트 중지 요청 (단계마다 저장되므로 끝난 단계 결과는 남는다)")
-            self.bg(self.test_proc.stop)
-
-    # ------------------------------------------------------------------ ④ 단건 전송 (레이아웃 기반 동적 입력)
-    def _tab_single(self):
-        t = ttk.Frame(self.nb, padding=12)
-        self.nb.add(t, text="④ 단건 전송")
-        self.banner(t, "④ 전문 1건 보내 보기", "인터페이스를 고르면 그 인터페이스의 전문 항목으로 입력 칸이 바뀝니다. "
-                    "값을 채워 보내고, 응답과 로그를 바로 확인하세요.", "tab_single")
-        body = ttk.PanedWindow(t, orient=tk.HORIZONTAL)
+    # ================================================================== ✉ 1건 보내 보기
+    def _page_single(self, p):
+        self.page_title(p, "1건 보내 보기", "인터페이스를 고르면 그 인터페이스의 항목으로 입력 칸이 바뀝니다. 값을 채워 '보내기'를 누르면 결과가 오른쪽에 나옵니다.",
+                        "tab_single")
+        body = ttk.PanedWindow(p, orient=tk.HORIZONTAL)
         body.pack(fill=tk.BOTH, expand=True)
         left = ttk.Frame(body)
         body.add(left, weight=3)
-
         top = ttk.Frame(left)
         top.pack(fill=tk.X)
         ttk.Label(top, text="인터페이스", font=(self.fam, 12, "bold")).pack(side=tk.LEFT)
@@ -828,81 +1265,73 @@ class App(tk.Tk):
         self.cb_if.pack(side=tk.LEFT, padx=6)
         self.cb_if.bind("<<ComboboxSelected>>", lambda e: self._single_reload())
         self.cb_if.bind("<Return>", lambda e: self._single_reload())
-        self.tip(ttk.Button(top, text="입력 칸 다시 만들기", command=self._single_reload),
-                 "설정 파일·엑셀을 다시 읽어 이 인터페이스의 전문 항목으로 입력 칸을 만듭니다").pack(side=tk.LEFT)
         self.if_info = tk.Label(left, text="", fg=COLORS["primary_d"], anchor="w", justify=tk.LEFT, font=(self.fam, 10))
         self.if_info.pack(fill=tk.X, pady=(4, 6))
-
-        self.form = ttk.LabelFrame(left, text="요청 항목 (이 인터페이스의 전문 레이아웃으로 만들어짐)", style="Card.TLabelframe")
+        self.form = ttk.LabelFrame(left, text="보낼 값", style="Card.TLabelframe")
         self.form.pack(fill=tk.X)
         extra = ttk.Frame(left)
-        extra.pack(fill=tk.X, pady=(6, 0))
+        self.advanced(extra, fill=tk.X, pady=(6, 0))
         ttk.Label(extra, text="추가 항목(JSON)").pack(side=tk.LEFT)
         self.v_extra = tk.StringVar()
-        self.tip(ttk.Entry(extra, textvariable=self.v_extra, width=40),
-                 "레이아웃에 없는 항목을 더 보낼 때 (HTTP). 예) {\"channel\": \"APP\"}").pack(side=tk.LEFT, padx=4, fill=tk.X, expand=True)
-
+        tip(ttk.Entry(extra, textvariable=self.v_extra, width=40), "레이아웃에 없는 항목을 더 보낼 때 (HTTP). 예) {\"channel\": \"APP\"}"
+            ).pack(side=tk.LEFT, padx=4, fill=tk.X, expand=True)
         bf = ttk.Frame(left)
         bf.pack(fill=tk.X, pady=8)
-        self.tip(ttk.Button(bf, text="보내기", style="Primary.TButton", command=self.send_single), "입력한 값으로 전문 1건 송신").pack(side=tk.LEFT)
-        self.tip(ttk.Button(bf, text="전문 미리보기", command=self.preview_single),
-                 "실제로 나갈 전문(고정길이는 길이헤더 포함)을 항목별로 보여 줍니다. 보내지는 않습니다").pack(side=tk.LEFT, padx=6)
-        self.tip(ttk.Button(bf, text="이 거래 재전송", command=lambda: self.send_follow("0201")),
-                 "방금 보낸 거래를 같은 거래고유번호, 거래구분 0201로 다시 보냄. 원거래 결과가 와야 정상").pack(side=tk.LEFT)
-        self.tip(ttk.Button(bf, text="이 거래 취소", command=lambda: self.send_follow("0420")),
-                 "방금 보낸 거래를 0420(취소)으로 보냄").pack(side=tk.LEFT, padx=6)
-        bf2 = ttk.Frame(left)
-        bf2.pack(fill=tk.X)
-        ttk.Button(bf2, text="원장 조회", command=lambda: self.ledger_lookup(self.last_txn)).pack(side=tk.LEFT)
-        ttk.Button(bf2, text="전문 로그 보기", command=lambda: self.log_search(self.last_txn)).pack(side=tk.LEFT, padx=6)
-        self.lbl_last = ttk.Label(bf2, text="", style="Hint.TLabel")
+        ttk.Button(bf, text="보내기", style="Big.Primary.TButton", command=self.send_single).pack(side=tk.LEFT)
+        tip(ttk.Button(bf, text="미리보기", command=self.preview_single), "실제로 나갈 전문을 항목별로 보여 줍니다. 보내지는 않습니다").pack(side=tk.LEFT, padx=6)
+        b2 = ttk.Frame(bf)
+        self.advanced(b2, side=tk.LEFT)
+        tip(ttk.Button(b2, text="같은 거래 재전송", command=lambda: self.send_follow("0201")),
+            "방금 보낸 거래를 같은 거래번호로 다시 보냄(0201). 원래 결과가 그대로 와야 정상").pack(side=tk.LEFT)
+        tip(ttk.Button(b2, text="이 거래 취소", command=lambda: self.send_follow("0420")), "방금 보낸 거래를 취소(0420)").pack(side=tk.LEFT, padx=6)
+        bf3 = ttk.Frame(left)
+        bf3.pack(fill=tk.X)
+        ttk.Button(bf3, text="원장(서버 기록) 확인", command=lambda: self.ledger_lookup(self.last_txn)).pack(side=tk.LEFT)
+        ttk.Button(bf3, text="전문 로그 보기", command=lambda: self.log_search(self.last_txn)).pack(side=tk.LEFT, padx=6)
+        self.lbl_last = ttk.Label(bf3, text="", style="Hint.TLabel")
         self.lbl_last.pack(side=tk.LEFT, padx=6)
-
         right = ttk.LabelFrame(body, text="결과", style="Card.TLabelframe")
         body.add(right, weight=2)
-        self.single_verdict = tk.Label(right, text="", font=(self.fam, 16, "bold"), anchor="w")
+        self.single_verdict = tk.Label(right, text="", font=(self.fam, 15, "bold"), anchor="w", justify=tk.LEFT, wraplength=440)
         self.single_verdict.pack(fill=tk.X)
         self.single_out = ScrolledText(right, font=(self.mono, 10), width=50)
         self.single_out.pack(fill=tk.BOTH, expand=True)
         self.single_out.tag_configure("h", foreground=COLORS["primary_d"], font=(self.mono, 10, "bold"))
-        self.after(200, lambda: (self._fill_if_list(), self._single_reload()))
-
-    def _load_cfg(self):
-        from metatest.config import load_config
-        return load_config(self.v_cfg.get())
-
-    def _reload_excel_hints(self):
-        path = self.v_xlsx.get()
-
-        def work():
-            h = read_excel_hints(path) if Path(path).exists() else {"ids": [], "samples": {}}
-            self.ui(lambda: self._apply_hints(h))
-        self.bg(work)
-
-    def _apply_hints(self, h):
-        self.excel_hints = h
-        self._fill_if_list()
-        self._single_reload()
+        self.after(300, lambda: (self._fill_if_list(), self._single_reload()))
 
     def _fill_if_list(self):
+        if not hasattr(self, "cb_if"):
+            return
         ids = []
         try:
-            cfg = self._load_cfg()
-            ids += [k for k in cfg.get("interfaces", {}) if k != "default" and not any(ch in k for ch in "*?[")]
+            ids += [k for k in self.load_cfg().get("interfaces", {}) if k != "default" and not any(ch in k for ch in "*?[")]
         except Exception:
             pass
-        ids += [i for i, _ in self.excel_hints["ids"]]
-        vals = list(dict.fromkeys(ids or ["IF-FEP-001", "IF-EAI-001"]))
-        self.cb_if.configure(values=vals)
+        ids += [str(r["인터페이스 ID"]) for r in self.db.rows(DB.SHEET_IFS)[1] if r.get("인터페이스 ID")]
+        self.cb_if.configure(values=list(dict.fromkeys(ids or ["IF-FEP-001", "IF-EAI-001"])))
 
-    def _single_reload(self):
+    def _case_sample(self, if_id):
+        for r in self.db.rows(DB.SHEET_CASES)[1]:
+            if str(r.get("인터페이스 ID")) != if_id or r.get("시나리오 유형") not in (None, "정상"):
+                continue
+            try:
+                d = json.loads(r.get("요청 데이터") or "")
+            except ValueError:
+                continue
+            if isinstance(d, dict) and "_mode" not in d and "test_flag" not in d:
+                return {k: v for k, v in d.items() if not k.startswith("_")}
+        return {}
+
+    def _single_reload(self, prefill=None):
+        if not hasattr(self, "form"):
+            return
         from metatest.config import interface_conf
         for w in self.form.winfo_children():
             w.destroy()
         self.form_vars, self.form_meta = {}, []
         if_id = self.v_if.get().strip() or "default"
         try:
-            cfg = self._load_cfg()
+            cfg = self.load_cfg()
             conf = interface_conf(cfg, if_id)
         except Exception as e:
             self.cur = None
@@ -914,31 +1343,24 @@ class App(tk.Tk):
         layout = cfg.get("layouts", {}).get(lname) or []
         self.cur = {"cfg": cfg, "conf": conf, "layout": layout, "proto": proto, "if_id": if_id}
         code_f = pf.get("code_field", "resp_code")
-        req_fields = [f for f in layout if not f.get("response") and f["name"] != code_f]
-        sample = self.excel_hints["samples"].get(if_id, {})
-        name = dict(self.excel_hints["ids"]).get(if_id, "")
+        req = [f for f in layout if not f.get("response") and f["name"] != code_f]
+        sample = prefill if prefill is not None else self._case_sample(if_id)
+        name = next((r.get("인터페이스명") for r in self.db.rows(DB.SHEET_IFS)[1] if r.get("인터페이스 ID") == if_id), "") or ""
         where = conf.get("url") if proto == "http" else f"{conf.get('host')}:{conf.get('port')}"
         total = sum(int(f["length"]) for f in layout)
-        txt = (f"{if_id} {name}  ·  {'HTTP JSON' if proto == 'http' else 'TCP 고정길이'} → {where}\n"
-               f"전문 레이아웃: {lname or '(지정 없음)'}"
-               + (f" · 요청 항목 {len(req_fields)}개 · 전문 길이 {total}바이트" if layout else "")
-               + (" · 엑셀 '정상' 케이스 값으로 미리 채움" if sample else ""))
-        self.if_info.configure(text=txt, fg=COLORS["primary_d"])
-        row0 = 1
-        if not req_fields:
+        self.if_info.configure(text=f"{if_id} {name}  ·  {'HTTP JSON' if proto == 'http' else 'TCP 고정길이'} → {where}"
+                                    + (f"  ·  항목 {len(req)}개, 전문 {total}바이트" if layout else ""), fg=COLORS["primary_d"])
+        adv = self.st.get("mode") == "고급"
+        if not req:
             keys = [pf.get("msg_type_field", "msg_type"), pf.get("txn_id_field", "txn_id")] + (list(sample) or ["amount"])
-            req_fields = [{"name": k, "length": 0, "type": "AN"} for k in dict.fromkeys(keys)]
-            ttk.Label(self.form, text="이 인터페이스는 설정 파일에 전문 레이아웃(request_layout)이 없어 기본 항목으로 만들었습니다. "
-                      "설정 파일에 레이아웃을 지정하면 정확한 항목이 나옵니다.", style="Hint.TLabel",
-                      wraplength=600).grid(row=0, column=0, columnspan=4, sticky="w")
-        for c, h in enumerate(("항목", "값", "형식", "설명")):
-            ttk.Label(self.form, text=h, font=(self.fam, 10, "bold"), foreground=COLORS["muted"]
-                      ).grid(row=row0, column=c, sticky="w", padx=4)
+            req = [{"name": k, "length": 0, "type": "AN"} for k in dict.fromkeys(keys)]
+            ttk.Label(self.form, text="이 인터페이스는 설정 파일에 전문 형식(request_layout)이 없어 기본 항목으로 만들었습니다.",
+                      style="Hint.TLabel", wraplength=600).grid(row=0, column=0, columnspan=4, sticky="w")
         enc = conf.get("encoding", "euc-kr")
-        for i, f in enumerate(req_fields, start=row0 + 1):
+        auto_fields = {pf.get("txn_id_field"), pf.get("if_id_field")}
+        row = 1
+        for f in req:
             n = f["name"]
-            ttk.Label(self.form, text=f.get("label", n) + (f"  ({n})" if f.get("label") else ""), font=(self.fam, 11, "bold")
-                      ).grid(row=i, column=0, sticky="w", padx=4, pady=2)
             if n == pf.get("txn_id_field"):
                 val = "{AUTO}"
             elif n == pf.get("if_id_field"):
@@ -950,45 +1372,48 @@ class App(tk.Tk):
             else:
                 val = f.get("default", f.get("example", ""))
             var = tk.StringVar(value=str(val))
+            self.form_vars[n] = var
+            if n in auto_fields and not adv:      # 쉬운 모드: 자동으로 채워지는 칸은 숨김
+                continue
+            ttk.Label(self.form, text=f.get("label", n) + (f" ({n})" if adv and f.get("label") else ""), font=(self.fam, 11, "bold")
+                      ).grid(row=row, column=0, sticky="w", padx=4, pady=2)
             choices = f.get("values")
             if choices is None and n == pf.get("msg_type_field"):
                 choices = [pf.get("default_msg_type", "0200"), pf.get("retransmit_msg_type", "0201"), pf.get("cancel_msg_type", "0420")]
-            if choices:
-                w = ttk.Combobox(self.form, textvariable=var, values=[str(c) for c in choices], width=27)
-            else:
-                w = ttk.Entry(self.form, textvariable=var, width=30)
-            w.grid(row=i, column=1, sticky="w", padx=4)
-            if n == pf.get("txn_id_field"):
-                self.tip(w, "{AUTO} = 보낼 때마다 새 거래고유번호를 만듦. 특정 번호로 보내려면 직접 입력")
-            fmt = (f"{'숫자' if f.get('type', 'AN').upper() == 'N' else '문자'} {f['length']}바이트") if f.get("length") else ""
-            lb_fmt = tk.Label(self.form, text=fmt, fg=COLORS["muted"], font=(self.fam, 10))
-            lb_fmt.grid(row=i, column=2, sticky="w", padx=4)
-            ttk.Label(self.form, text=f.get("desc", ""), style="Hint.TLabel").grid(row=i, column=3, sticky="w", padx=4)
-            self.form_vars[n] = var
-            self.form_meta.append((f, var, lb_fmt))
-            var.trace_add("write", lambda *_, ff=f, vv=var, lb=lb_fmt, base=fmt: self._validate(ff, vv, lb, base, enc))
-            self._validate(f, var, lb_fmt, fmt, enc)
+            w = ttk.Combobox(self.form, textvariable=var, values=[str(c) for c in choices], width=27) if choices else \
+                ttk.Entry(self.form, textvariable=var, width=30)
+            w.grid(row=row, column=1, sticky="w", padx=4)
+            fmt = (f"{'숫자' if f.get('type', 'AN').upper() == 'N' else '글자'} {f['length']}자리") if f.get("length") else ""
+            lb = tk.Label(self.form, text=fmt, fg=COLORS["muted"], font=(self.fam, 10))
+            lb.grid(row=row, column=2, sticky="w", padx=4)
+            ttk.Label(self.form, text=f.get("desc", ""), style="Hint.TLabel").grid(row=row, column=3, sticky="w", padx=4)
+            self.form_meta.append((f, var, lb))
+            var.trace_add("write", lambda *_, ff=f, vv=var, l=lb, b=fmt: self._validate(ff, vv, l, b, enc))
+            self._validate(f, var, lb, fmt, enc)
+            row += 1
+        if not adv:
+            ttk.Label(self.form, text="거래번호·인터페이스ID는 자동으로 채워집니다 (고급 모드에서 보임).", style="Hint.TLabel"
+                      ).grid(row=row, column=0, columnspan=4, sticky="w", pady=(4, 0))
         self.s["single_if"] = if_id
 
     def _validate(self, f, var, lb, base, enc):
         v = var.get()
         if not f.get("length") or v == "{AUTO}":
             lb.configure(text=base, fg=COLORS["muted"])
-            return True
+            return
         problems = []
         try:
             blen = len(v.encode(enc))
         except UnicodeEncodeError:
             blen, problems = len(v), [f"{enc}로 못 바꾸는 글자"]
         if blen > int(f["length"]):
-            problems.append(f"{blen}바이트로 {f['length']} 초과")
+            problems.append(f"{blen}자리로 {f['length']}자리 넘음")
         if f.get("type", "AN").upper() == "N" and v and not v.lstrip("-").isdigit():
-            problems.append("숫자만")
+            problems.append("숫자만 넣으세요")
         if problems:
             lb.configure(text="⚠ " + ", ".join(problems), fg=COLORS["bad"])
-            return False
-        lb.configure(text=f"{base} (현재 {blen})" if v else base, fg=COLORS["muted"])
-        return True
+        else:
+            lb.configure(text=f"{base} (지금 {blen})" if v else base, fg=COLORS["muted"])
 
     def _collect(self):
         data = {k: v.get().strip() for k, v in self.form_vars.items()}
@@ -1004,8 +1429,7 @@ class App(tk.Tk):
                 messagebox.showerror("추가 항목", f"JSON 형식 오류: {e}")
                 return None
         bad = [f.get("label", f["name"]) for f, var, lb in self.form_meta if str(lb.cget("fg")) == COLORS["bad"]]
-        if bad and not messagebox.askyesno("입력 확인", f"형식이 맞지 않는 항목이 있습니다: {', '.join(bad)}\n"
-                                                      "그대로 보내면 전문을 만들지 못할 수 있습니다(BUILD_ERROR). 보낼까요?"):
+        if bad and not messagebox.askyesno("입력 확인", f"형식이 맞지 않는 항목이 있습니다: {', '.join(bad)}\n그래도 보낼까요?"):
             return None
         return data
 
@@ -1020,26 +1444,24 @@ class App(tk.Tk):
             return
         cfg, conf, layout = self.cur["cfg"], self.cur["conf"], self.cur["layout"]
         fields = fill_fields(cfg, self.cur["if_id"], data)
-        out = [("=== 전문 미리보기 (아직 보내지 않음)\n", "h")]
+        out = [("=== 미리보기 (아직 보내지 않음)\n", "h")]
         if self.cur["proto"] == "http":
             out.append(("HTTP POST " + conf.get("url", "") + "\n" + json.dumps(fields, ensure_ascii=False, indent=1) + "\n\n", None))
         else:
-            enc = conf.get("encoding", "euc-kr")
-            hl = int(conf.get("length_header", 4))
+            enc, hl = conf.get("encoding", "euc-kr"), int(conf.get("length_header", 4))
             try:
                 body = L.build(layout, fields, enc)
             except L.LayoutError as e:
                 self._single_show(out + [(f"전문을 만들 수 없음: {e}\n\n", None)])
                 return
             raw = frame(body, hl)
-            out.append((f"길이헤더 '{raw[:hl].decode()}' + 본문 {len(body)}바이트\n", None))
+            out.append((f"길이 '{raw[:hl].decode()}' + 본문 {len(body)}바이트\n", None))
             pos = 0
             for f in layout:
                 ln = int(f["length"])
-                seg = body[pos:pos + ln].decode(enc, "replace")
-                out.append((f"{pos:>3}~{pos + ln - 1:<3} {f.get('label', f['name'])} [{seg}]\n", None))
+                out.append((f"{pos:>3}~{pos + ln - 1:<3} {f.get('label', f['name'])} [{body[pos:pos + ln].decode(enc, 'replace')}]\n", None))
                 pos += ln
-            out.append(("전체: " + raw.decode(enc, "replace") + "\n\n", None))
+            out.append(("\n", None))
         self._single_show(out)
 
     def send_follow(self, mt):
@@ -1066,11 +1488,6 @@ class App(tk.Tk):
         if data is None:
             return
         cfg, conf, if_id, layout = self.cur["cfg"], dict(self.cur["conf"]), self.cur["if_id"], self.cur["layout"]
-        host = self.v_host.get().strip()
-        if host and conf.get("host") in ("127.0.0.1", "localhost"):
-            conf["host"] = host
-        if host and "url" in conf:
-            conf["url"] = re.sub(r"//(127\.0\.0\.1|localhost)", "//" + host, conf["url"])
         pf = cfg.get("protocol_fields", {})
         code_f = pf.get("code_field", "resp_code")
         self.single_verdict.configure(text="⏳ 보내는 중…", fg=COLORS["muted"])
@@ -1087,27 +1504,27 @@ class App(tk.Tk):
                         await client.close()
                 res = asyncio.run(go())
             except Exception as e:
-                self.ui(lambda: (self._single_show([(f"오류: {e}\n\n", None)]),
+                self.ui(lambda e=e: (self._single_show([(f"오류: {e}\n\n", None)]),
                                  self.single_verdict.configure(text="✖ 보내지 못함", fg=COLORS["bad"])))
                 return
             tid = fields.get(pf.get("txn_id_field", "txn_id"))
             self.last_txn = tid
             code = res.code(code_f)
             labels = {f["name"]: f.get("label", f["name"]) for f in layout}
-            lines = [(f"=== {time.strftime('%H:%M:%S')} {if_id}  거래 {tid}\n", "h"),
+            lines = [(f"=== {time.strftime('%H:%M:%S')} {if_id}  거래번호 {tid}\n", "h"),
                      (f"보냄: {json.dumps(fields, ensure_ascii=False)}\n", None),
                      (f"결과: {res.status}  {res.elapsed_ms:.0f}ms  {res.detail}\n", None)]
             lines += [(f"  {labels.get(k, k)} = {v}\n", None) for k, v in res.fields.items()]
             lines.append(("\n", None))
             if code in pf.get("success_codes", ["00"]):
-                verdict, color = f"✔ 응답코드 {code} (정상 승인)", COLORS["good"]
+                verdict, color = f"✔ 정상 응답 (응답코드 {code})", COLORS["good"]
             elif res.status == "OK":
-                verdict, color = f"■ 응답코드 {code} {res.fields.get('resp_msg', '')}".strip(), COLORS["warn"]
+                verdict, color = f"■ 거절·오류 응답 (응답코드 {code} {res.fields.get('resp_msg', '')})".strip(), COLORS["warn"]
             else:
-                verdict, color = f"✖ {code} – 응답 없음/연결 오류", COLORS["bad"]
-            self.log("단건", f"{if_id} txn={tid} → {res.status} {res.fields.get(code_f, '')} {res.elapsed_ms:.0f}ms")
+                verdict, color = f"✖ 응답 없음·연결 오류 ({code})", COLORS["bad"]
+            self.log("1건", f"{if_id} txn={tid} → {res.status} {res.fields.get(code_f, '')} {res.elapsed_ms:.0f}ms")
             self.ui(lambda: (self._single_show(lines), self.single_verdict.configure(text=verdict, fg=color),
-                             self.lbl_last.configure(text=f"마지막 거래: {tid}"), self.v_txn.set(tid)))
+                             self.lbl_last.configure(text=f"마지막 거래번호: {tid}"), self.v_txn.set(tid)))
         self.bg(work)
 
     def _single_show(self, parts):
@@ -1115,44 +1532,65 @@ class App(tk.Tk):
             self.single_out.insert(tk.END, text, tag)
         self.single_out.see(tk.END)
 
-    # ------------------------------------------------------------------ ⑤ 결과·로그·원장
-    def _tab_results(self):
-        t = ttk.Frame(self.nb, padding=12)
-        self.nb.add(t, text="⑤ 결과·로그·원장")
-        self.banner(t, "⑤ 결과 확인과 원인 찾기", "실행 보고서를 읽고, 실패한 거래는 거래고유번호로 전문 로그와 원장을 찾아 원인을 봅니다.", "tab_result")
-        top = ttk.Frame(t)
+    # ================================================================== 📊 결과·로그
+    def _page_results(self, p):
+        self.page_title(p, "결과·로그", "실행할 때마다 기록이 남습니다. 실패한 거래는 거래번호로 전문 로그와 원장(서버 기록)을 찾아 원인을 봅니다.", "tab_result")
+        top = ttk.Frame(p)
         top.pack(fill=tk.X)
-        ttk.Button(top, text="엑셀 열기", command=lambda: self.open_path(self.v_xlsx.get())).pack(side=tk.LEFT)
-        ttk.Button(top, text="결과 폴더", command=lambda: self.open_path(ROOT / "results")).pack(side=tk.LEFT, padx=4)
-        ttk.Button(top, text="로그 폴더", command=lambda: self.open_path(SERVER_DIR / "logs")).pack(side=tk.LEFT)
-        ttk.Separator(top, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=10)
-        ttk.Label(top, text="거래고유번호").pack(side=tk.LEFT)
+        ttk.Label(top, text="거래번호").pack(side=tk.LEFT)
         ttk.Entry(top, textvariable=self.v_txn, width=24).pack(side=tk.LEFT, padx=4)
-        self.tip(ttk.Button(top, text="전문 로그 검색", style="Primary.TButton", command=lambda: self.log_search(self.v_txn.get())),
-                 "서버 로그에서 이 거래의 모든 줄을 모아 봅니다").pack(side=tk.LEFT)
-        self.tip(ttk.Button(top, text="원장 조회", command=lambda: self.ledger_lookup(self.v_txn.get())),
-                 "이 거래가 원장(거래 기록)에 어떤 상태로 있는지 (샘플 서버만)").pack(side=tk.LEFT, padx=4)
-        self.tip(ttk.Button(top, text="원장 현황", command=self.ledger_stats), "상태별 건수. UNKNOWN·PENDING이 남아 있으면 확인 필요").pack(side=tk.LEFT)
-        self.tip(ttk.Button(top, text="기관 대사", command=self.recon), "FEP 원장과 가상 기관 원장을 거래번호로 하나씩 비교").pack(side=tk.LEFT, padx=4)
-
-        pw = ttk.PanedWindow(t, orient=tk.HORIZONTAL)
+        tip(ttk.Button(top, text="전문 로그 찾기", style="Primary.TButton", command=lambda: self.log_search(self.v_txn.get())),
+            "서버 로그에서 이 거래의 모든 줄을 모아 봅니다").pack(side=tk.LEFT)
+        tip(ttk.Button(top, text="원장 확인", command=lambda: self.ledger_lookup(self.v_txn.get())),
+            "이 거래가 서버 기록에 어떤 상태로 남았는지 (샘플 서버만)").pack(side=tk.LEFT, padx=4)
+        a = ttk.Frame(top)
+        self.advanced(a, side=tk.LEFT)
+        tip(ttk.Button(a, text="원장 현황", command=lambda: self._http_get("/ledger", "원장 상태별 건수")), "상태별 건수").pack(side=tk.LEFT)
+        tip(ttk.Button(a, text="기관 대사", command=self.recon), "FEP 원장과 가상 기관 원장을 하나씩 비교").pack(side=tk.LEFT, padx=4)
+        ttk.Button(top, text="결과 폴더", command=lambda: self.open_path(ROOT / "results")).pack(side=tk.RIGHT)
+        ttk.Button(top, text="로그 폴더", command=lambda: self.open_path(SERVER_DIR / "logs")).pack(side=tk.RIGHT, padx=4)
+        pw = ttk.PanedWindow(p, orient=tk.HORIZONTAL)
         pw.pack(fill=tk.BOTH, expand=True, pady=8)
         lf = ttk.Frame(pw)
-        pw.add(lf, weight=1)
-        ttk.Label(lf, text="실행 보고서 (최신이 위)", font=(self.fam, 11, "bold")).pack(anchor="w")
-        self.res_list = tk.Listbox(lf, width=22, font=(self.fam, 11))
-        self.res_list.pack(fill=tk.BOTH, expand=True)
-        self.res_list.bind("<<ListboxSelect>>", lambda e: self._show_report())
-        ttk.Button(lf, text="새로고침", command=self.refresh_results).pack(fill=tk.X)
+        pw.add(lf, weight=2)
+        ttk.Label(lf, text="실행 기록 (최신이 위)", font=(self.fam, 11, "bold")).pack(anchor="w")
+        self.grid_runs = Grid(lf, self.fam, height=12)
+        self.grid_runs.pack(fill=tk.BOTH, expand=True)
+        self.grid_runs.tree.bind("<<TreeviewSelect>>", lambda e: self._show_run())
         self.res_view = ScrolledText(pw, font=(self.mono, 10))
-        pw.add(self.res_view, weight=4)
+        pw.add(self.res_view, weight=3)
         for tag, color in (("ok", COLORS["good"]), ("err", COLORS["bad"]), ("warn", COLORS["warn"]), ("h", COLORS["primary_d"])):
             self.res_view.tag_configure(tag, foreground=color)
         self.res_view.tag_configure("h", font=(self.mono, 11, "bold"))
-        self.refresh_results()
 
-    def view(self, title, text):
-        self.select_tab("results")
+    def results_refresh(self):
+        if not hasattr(self, "grid_runs"):
+            return
+        rows = self.db.runs(200)
+        for r in rows:
+            r["작업"] = JOB_NAMES.get(r["작업"], r["작업"])
+            r["시작"] = (r["시작"] or "")[5:16]
+        self.grid_runs.load(["시작", "작업", "결과", "대상 서버"], rows, {"시작": 110, "작업": 140, "결과": 90, "대상 서버": 150},
+                            lambda r: "bad" if r["결과"] == "실패 있음" else ("ok" if r["결과"] == "완료" else "warn"))
+
+    def _show_run(self):
+        sel = self.grid_runs.selected()
+        if not sel:
+            return
+        r = next((x for x in self.db.runs(500) if x["_row"] == sel[0]), None)
+        if not r:
+            return
+        path = r.get("보고서")
+        if path and not Path(path).is_absolute():
+            path = ROOT / path
+        if path and Path(path).exists():
+            self.view(Path(path).name, Path(path).read_text(encoding="utf-8"), switch=False)
+        else:
+            self.view("실행 요약", json.dumps(json.loads(r.get("요약") or "{}"), ensure_ascii=False, indent=1), switch=False)
+
+    def view(self, title, text, switch=True):
+        if switch:
+            self.show_page("results")
         self.res_view.delete("1.0", tk.END)
         self.res_view.insert(tk.END, f"### {title}\n\n", "h")
         for ln in text.splitlines():
@@ -1163,30 +1601,9 @@ class App(tk.Tk):
                 tag = "ok"
             elif re.search(r"TIMEOUT|UNKNOWN|INST-TO|DROP", ln):
                 tag = "warn"
-            elif ln.startswith("#") or ln.startswith("---"):
+            elif ln.startswith(("#", "---")):
                 tag = "h"
             self.res_view.insert(tk.END, ln + "\n", tag)
-
-    def refresh_results(self):
-        self.reports = sorted(glob.glob(str(ROOT / "results" / "run_*.md")), reverse=True)
-        self.res_list.delete(0, tk.END)
-        for p in self.reports:
-            s = Path(p).stem.replace("run_", "")
-            self.res_list.insert(tk.END, f"{s[:4]}-{s[4:6]}-{s[6:8]} {s[9:11]}:{s[11:13]}:{s[13:15]}" if len(s) >= 15 else s)
-
-    def _show_latest_report(self):
-        if self.reports:
-            self.res_list.selection_clear(0, tk.END)
-            self.res_list.selection_set(0)
-            self._show_report()
-        else:
-            self.select_tab("results")
-
-    def _show_report(self):
-        sel = self.res_list.curselection()
-        if sel:
-            p = Path(self.reports[sel[0]])
-            self.view(p.name, p.read_text(encoding="utf-8"))
 
     def open_path(self, p):
         p = Path(p)
@@ -1196,12 +1613,13 @@ class App(tk.Tk):
         if WIN:
             os.startfile(str(p))
         else:
+            import subprocess
             subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(p)])
 
     def log_search(self, txn):
         txn = (txn or "").strip()
         if not txn:
-            messagebox.showinfo("거래번호", "거래고유번호를 입력하세요 (단건 전송 뒤에는 자동으로 채워짐)")
+            messagebox.showinfo("거래번호", "거래번호를 입력하세요 (1건 보내기 뒤에는 자동으로 채워짐)")
             return
         self.v_txn.set(txn)
         out = []
@@ -1212,83 +1630,77 @@ class App(tk.Tk):
             if hits:
                 out += [f"--- {Path(f).name} ({len(hits)}줄)"] + hits[-200:] + [""]
         if not files:
-            out.append(f"로그 파일이 없습니다: {SERVER_DIR / 'logs'} (샘플 서버를 이 폴더에서 띄웠는지 확인. 파이썬 모의 서버는 로그 파일 없음)")
+            out.append(f"로그 파일이 없습니다: {SERVER_DIR / 'logs'} (샘플 서버만 로그 파일을 남깁니다)")
         elif not out:
-            out.append("일치하는 줄이 없습니다. 로그는 1~2초 늦게 기록되니 잠시 뒤 다시 검색해 보세요.")
-        out.append("읽는 순서: IN(도구→FEP) → INST-REQ(FEP→기관) → INST-RES(기관→FEP) → OUT(FEP→도구). app.log에서 처리 판단 확인")
+            out.append("일치하는 줄이 없습니다. 로그는 1~2초 늦게 기록되니 잠시 뒤 다시 찾아 보세요.")
+        out.append("읽는 순서: IN(도구→FEP) → INST-REQ(FEP→기관) → INST-RES(기관→FEP) → OUT(FEP→도구)")
         self.view(f"전문 로그 {txn}", "\n".join(out))
 
     def _http_get(self, path, title):
-        host = self.v_host.get().strip() or "127.0.0.1"
+        srv = self.st.get("server") or {}
+        host, port = srv.get("호스트") or "127.0.0.1", srv.get("HTTP 포트") or 9102
 
         def work():
             try:
-                with urllib.request.urlopen(f"http://{host}:9102{path}", timeout=5) as r:
+                with urllib.request.urlopen(f"http://{host}:{port}{path}", timeout=5) as r:
                     body = json.dumps(json.loads(r.read().decode()), ensure_ascii=False, indent=1)
             except Exception as e:
-                body = f"조회 실패: {e}\n(원장 조회는 샘플 서버만 지원. 서버가 떠 있는지 확인)"
+                body = f"조회 실패: {e}\n(원장 조회는 샘플 서버만 됩니다. 서버가 켜져 있는지 확인)"
             self.ui(lambda: self.view(title, body))
         self.bg(work)
 
     def ledger_lookup(self, txn):
         txn = (txn or "").strip()
         if not txn:
-            messagebox.showinfo("거래번호", "거래고유번호를 입력하세요")
+            messagebox.showinfo("거래번호", "거래번호를 입력하세요")
             return
         self.v_txn.set(txn)
-        self._http_get(f"/ledger/{urllib.request.quote(txn)}", f"원장 {txn}  (status: APPROVED 승인 / REJECTED 거절 / "
-                                                                f"CANCELLED 취소 / UNKNOWN 결과 모름 / PENDING 처리 중)")
-
-    def ledger_stats(self):
-        self._http_get("/ledger", "원장 상태별 건수")
+        self._http_get(f"/ledger/{urllib.request.quote(txn)}", f"원장 {txn}  (APPROVED 승인 / REJECTED 거절 / CANCELLED 취소 / "
+                                                                f"UNKNOWN 결과 모름 / PENDING 처리 중)")
 
     def recon(self):
         script = SERVER_DIR / "tools" / "recon.py"
-        if self.v_mode.get() == MODES[1]:
+        kind = (self.st.get("server") or {}).get("종류")
+        self.toggle_console(True)
+        if kind == DB.SERVER_KINDS[1]:
             tmp = Path(tempfile.mkdtemp(prefix="recon_"))
-
-            def after_cp(p, code):
-                if code == 0:
-                    self.run_cmd("대사", [sys.executable, str(script), str(tmp)], ROOT)
-            self.log("GUI", f"도커 볼륨의 원장 파일을 {tmp} 로 복사해 대사합니다")
-            self.run_cmd("docker", ["docker", "compose", "cp", "fep:/app/data/.", str(tmp)], SERVER_DIR, after_cp)
-        elif self.v_mode.get() == MODES[0]:
+            self.run_cmd("docker", ["docker", "compose", "cp", "fep:/app/data/.", str(tmp)], SERVER_DIR,
+                         lambda p, code: code == 0 and self.run_cmd("대사", [sys.executable, str(script), str(tmp)], ROOT))
+        elif kind == DB.SERVER_KINDS[0]:
             self.run_cmd("대사", [sys.executable, str(script), str(SERVER_DIR / "data")], ROOT)
         else:
-            self.log("GUI", "기관 대사는 샘플 서버에서만 됩니다 (파이썬 모의 서버는 기관 원장이 따로 없음)")
+            self.log("GUI", "기관 대사는 샘플 서버에서만 됩니다")
 
-    # ------------------------------------------------------------------ ? 도움말
-    def _tab_help(self):
-        t = ttk.Frame(self.nb, padding=12)
-        self.nb.add(t, text="? 도움말")
-        top = ttk.Frame(t)
+    # ================================================================== ❓ 도움말·챗봇
+    def _page_help(self, p):
+        nb = ttk.Notebook(p)
+        nb.pack(fill=tk.BOTH, expand=True)
+        self.help_nb = nb
+        h = ttk.Frame(nb, padding=10)
+        c = ttk.Frame(nb, padding=10)
+        nb.add(h, text="도움말")
+        nb.add(c, text="💬 챗봇에게 묻기")
+        top = ttk.Frame(h)
         top.pack(fill=tk.X)
-        ttk.Label(top, text="도움말 검색", font=(self.fam, 12, "bold")).pack(side=tk.LEFT)
         self.v_hsearch = tk.StringVar()
         e = ttk.Entry(top, textvariable=self.v_hsearch, width=40, font=(self.fam, 12))
-        e.pack(side=tk.LEFT, padx=6)
+        e.pack(side=tk.LEFT)
         e.bind("<Return>", lambda ev: self._help_search())
-        ttk.Button(top, text="찾기", style="Primary.TButton", command=self._help_search).pack(side=tk.LEFT)
-        ttk.Button(top, text="챗봇에게 물어보기", command=lambda: (self.select_tab("chat"), self.v_chat.set(self.v_hsearch.get()))
-                   ).pack(side=tk.LEFT, padx=6)
-        pw = ttk.PanedWindow(t, orient=tk.HORIZONTAL)
+        ttk.Button(top, text="찾기", style="Primary.TButton", command=self._help_search).pack(side=tk.LEFT, padx=6)
+        pw = ttk.PanedWindow(h, orient=tk.HORIZONTAL)
         pw.pack(fill=tk.BOTH, expand=True, pady=8)
-        self.help_list = tk.Listbox(pw, width=28, font=(self.fam, 12), activestyle="none", selectbackground=COLORS["primary"])
+        self.help_list = tk.Listbox(pw, width=26, font=(self.fam, 12), activestyle="none", selectbackground=COLORS["primary"])
         pw.add(self.help_list, weight=1)
         for _, title, _, _ in helpdocs.TOPICS:
             self.help_list.insert(tk.END, "  " + title)
-        self.help_list.bind("<<ListboxSelect>>", lambda e: self._help_show_sel())
+        self.help_list.bind("<<ListboxSelect>>", lambda e: self.help_list.curselection() and self._help_show(self.help_list.curselection()[0]))
         self.help_view = ScrolledText(pw, font=(self.fam, 12), wrap=tk.WORD, padx=12, pady=10)
         pw.add(self.help_view, weight=4)
         self.help_view.tag_configure("title", font=(self.fam, 16, "bold"), foreground=COLORS["primary_d"])
         self.help_view.tag_configure("mark", background="#fff59d")
         self.help_list.selection_set(0)
         self._help_show(0)
-
-    def _help_show_sel(self):
-        sel = self.help_list.curselection()
-        if sel:
-            self._help_show(sel[0])
+        self._build_chat(c)
 
     def _help_show(self, idx, words=()):
         _, title, _, body = helpdocs.TOPICS[idx]
@@ -1303,15 +1715,14 @@ class App(tk.Tk):
                 pos = v.search(w, start, tk.END, nocase=True)
                 if not pos:
                     break
-                end = f"{pos}+{len(w)}c"
-                v.tag_add("mark", pos, end)
-                start = end
+                v.tag_add("mark", pos, f"{pos}+{len(w)}c")
+                start = f"{pos}+{len(w)}c"
         v.configure(state=tk.DISABLED)
 
     def _help_search(self):
         hits, words = search_help(self.v_hsearch.get(), n=1)
         if not hits:
-            messagebox.showinfo("도움말", "맞는 항목을 찾지 못했습니다. 다른 낱말로 찾거나 챗봇에게 물어보세요.")
+            messagebox.showinfo("도움말", "맞는 항목을 찾지 못했습니다. 챗봇에게 물어보세요.")
             return
         idx = [t[0] for t in helpdocs.TOPICS].index(hits[0][1])
         self.help_list.selection_clear(0, tk.END)
@@ -1321,44 +1732,38 @@ class App(tk.Tk):
 
     def show_help(self, topic_id):
         idx = [t[0] for t in helpdocs.TOPICS].index(topic_id)
-        self.select_tab("help")
+        self.show_page("help")
+        self.help_nb.select(0)
         self.help_list.selection_clear(0, tk.END)
         self.help_list.selection_set(idx)
         self.help_list.see(idx)
         self._help_show(idx)
 
-    # ------------------------------------------------------------------ 챗봇
-    def _tab_chat(self):
-        t = ttk.Frame(self.nb, padding=12)
-        self.nb.add(t, text="💬 챗봇")
+    def _build_chat(self, t):
         ok, _ = ai_available()
-        self.banner(t, "도움말 챗봇", "용어, 테스트 방법, 결과 읽는 법, 오류 해결을 물어보세요. 기본은 이 PC 안의 도움말에서 찾아 답하고, "
-                    "Claude 연결이 되어 있으면 AI가 풀어서 답합니다.", "start")
         opt = ttk.Frame(t)
         opt.pack(fill=tk.X)
         self.v_ai = tk.BooleanVar(value=ok)
-        self.tip(ttk.Checkbutton(opt, text="Claude AI로 답하기", variable=self.v_ai, command=self._chat_mode_label),
-                 "pip install anthropic 후 'ant auth login' 또는 환경변수 ANTHROPIC_API_KEY 설정이 필요합니다. "
-                 "연결이 안 되면 자동으로 도움말 검색 답변으로 바뀝니다").pack(side=tk.LEFT)
-        ttk.Label(opt, text="모델").pack(side=tk.LEFT, padx=(14, 4))
-        ttk.Entry(opt, textvariable=self.v_model, width=18).pack(side=tk.LEFT)
+        tip(ttk.Checkbutton(opt, text="Claude AI로 답하기", variable=self.v_ai, command=self._chat_mode_label),
+            "pip install anthropic 후 'ant auth login' 또는 환경변수 ANTHROPIC_API_KEY 설정이 필요합니다. 안 되면 도움말 검색으로 답합니다").pack(side=tk.LEFT)
+        a = ttk.Frame(opt)
+        self.advanced(a, side=tk.LEFT)
+        ttk.Label(a, text="  모델").pack(side=tk.LEFT, padx=(8, 4))
+        ttk.Entry(a, textvariable=self.v_model, width=18).pack(side=tk.LEFT)
         self.v_ctx = tk.BooleanVar(value=False)
-        self.tip(ttk.Checkbutton(opt, text="최근 실행 출력 함께 보내기", variable=self.v_ctx),
-                 "아래 '실행 출력'의 마지막 40줄을 질문에 붙여 보냅니다 (오류 원인을 물을 때). AI 모드에서만 외부로 전송됩니다"
-                 ).pack(side=tk.LEFT, padx=14)
+        tip(ttk.Checkbutton(opt, text="최근 실행 출력 같이 보내기", variable=self.v_ctx),
+            "실행 출력 마지막 40줄을 질문에 붙입니다 (오류 원인을 물을 때). AI 모드에서만 외부로 전송됩니다").pack(side=tk.LEFT, padx=14)
         self.lbl_chatmode = tk.Label(opt, text="", font=(self.fam, 10, "bold"))
         self.lbl_chatmode.pack(side=tk.RIGHT)
         self._chat_mode_label()
-
         self.chat_view = ScrolledText(t, font=(self.fam, 12), wrap=tk.WORD, padx=10, pady=8, height=14)
         self.chat_view.pack(fill=tk.BOTH, expand=True, pady=8)
-        self.chat_view.tag_configure("me", foreground="white", background=COLORS["primary"], lmargin1=260, lmargin2=260,
-                                     rmargin=8, spacing1=4, spacing3=4, font=(self.fam, 12, "bold"))
-        self.chat_view.tag_configure("bot", foreground=COLORS["ink"], background="#eceff1", lmargin1=8, lmargin2=8,
-                                     rmargin=160, spacing1=4, spacing3=4)
+        self.chat_view.tag_configure("me", foreground="white", background=COLORS["primary"], lmargin1=260, lmargin2=260, rmargin=8,
+                                     spacing1=4, spacing3=4, font=(self.fam, 12, "bold"))
+        self.chat_view.tag_configure("bot", foreground=COLORS["ink"], background="#eceff1", lmargin1=8, lmargin2=8, rmargin=160,
+                                     spacing1=4, spacing3=4)
         self.chat_view.tag_configure("meta", foreground=COLORS["muted"], font=(self.fam, 9))
         self._chat_add("bot", helpdocs.FAQ_INTRO, "도움말 챗봇")
-
         q = ttk.Frame(t)
         q.pack(fill=tk.X)
         ttk.Label(q, text="자주 묻는 질문:", style="Hint.TLabel").pack(side=tk.LEFT, padx=(0, 6))
@@ -1405,10 +1810,11 @@ class App(tk.Tk):
             return
         ctx = ""
         if self.v_ctx.get():
-            lines = self.console.get("1.0", tk.END).strip().splitlines()[-40:]
-            ctx = "\n\n[최근 실행 출력]\n" + "\n".join(lines)
-        state = (f"[현재 화면 상태] 대상 서버: {self.v_mode.get()}, 설정 파일: {Path(self.v_cfg.get()).name}, "
-                 f"서버 상태: {self.lbl_ready.cget('text')}")
+            ctx = "\n\n[최근 실행 출력]\n" + "\n".join(self.console.get("1.0", tk.END).strip().splitlines()[-40:])
+        s = self.st.get("summary") or {}
+        state = (f"[현재 상태] 대상 서버: {(self.st.get('server') or {}).get('이름')} ({self.st.get('ready')}), "
+                 f"실행 중: {self.st.get('job') or '없음'}, 케이스 성공 {s.get('성공')} 실패 {s.get('실패')} 미수행 {s.get('미수행')}, "
+                 f"열린 결함 {s.get('열린 결함')}, 지금 화면: {self.s.get('page')}")
         self.chat_hist.append({"role": "user", "content": f"{q}\n\n{state}{ctx}"})
         self.chat_view.insert(tk.END, "답변 작성 중…\n", "meta")
         self.chat_view.see(tk.END)
@@ -1421,11 +1827,11 @@ class App(tk.Tk):
             import anthropic
             client = anthropic.Anthropic()
             req = dict(model=model, max_tokens=4000, output_config={"effort": "low"},
-                       system=[{"type": "text", "text": chatbot_system(), "cache_control": {"type": "ephemeral"}}],
+                       system=[{"type": "text", "text": chatbot_system(ROOT), "cache_control": {"type": "ephemeral"}}],
                        messages=history)
             try:
                 resp = client.beta.messages.create(betas=["server-side-fallback-2026-07-01"], fallbacks="default", **req)
-            except TypeError:      # 오래된 SDK: fallbacks 인자를 모름
+            except TypeError:      # 오래된 SDK
                 resp = client.messages.create(**req)
             if resp.stop_reason == "refusal":
                 answer = "이 질문에는 답할 수 없습니다. 테스트 도구 사용법이나 테스트 방법으로 다시 물어봐 주세요."
@@ -1447,20 +1853,20 @@ class App(tk.Tk):
             v.delete(pos, f"{pos} lineend+1c")
         self._chat_add("bot", answer, meta)
 
-    # ------------------------------------------------------------------ 종료
+    # ================================================================== 종료
     def _on_close(self):
-        running = [n for n, p in self.servers.items() if p.alive()]
+        running = [n for n, p in self.servers_running.items() if p.alive()]
         if running:
-            ans = messagebox.askyesnocancel("종료", f"이 프로그램에서 띄운 서버({', '.join(running)})를 중지할까요?\n"
-                                                    "아니요 = 서버는 계속 실행")
+            ans = messagebox.askyesnocancel("종료", f"이 프로그램에서 켠 서버({', '.join(running)})를 끌까요?\n아니요 = 서버는 계속 실행")
             if ans is None:
                 return
             if ans:
                 for n in running:
-                    self.servers[n].stop()
-        if self.test_proc and self.test_proc.alive():
-            self.test_proc.stop()
+                    self.servers_running[n].stop()
+        if self.job and self.job.alive():
+            self.job.stop()
         self._save_settings()
+        self.db.close()
         self.destroy()
 
 
