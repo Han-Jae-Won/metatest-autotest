@@ -1541,6 +1541,7 @@ class App(tk.Tk):
         body.add(right, weight=2)
         self.single_verdict = tk.Label(right, text="", font=(self.fam, 15, "bold"), anchor="w", justify=tk.LEFT, wraplength=440)
         self.single_verdict.pack(fill=tk.X)
+        self.single_verdict.bind("<Configure>", lambda e: self.single_verdict.configure(wraplength=max(200, e.width - 8)))
         self.single_out = ScrolledText(right, font=(self.mono, 10), width=50)
         self.single_out.pack(fill=tk.BOTH, expand=True)
         self.single_out.tag_configure("h", foreground=COLORS["primary_d"], font=(self.mono, 10, "bold"))
