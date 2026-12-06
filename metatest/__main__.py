@@ -14,7 +14,9 @@
 
 테스트 DB (권장): -x 자리에 .db 파일을 주면 엑셀 대신 DB(SQLite)에서 읽고 결과도 DB에 쓴다.
   python -m metatest db-import -x 테스트.xlsx --db metatest.db       엑셀 → DB 가져오기 (--merge: 기존 행 유지, 같은 ID만 갱신)
-  python -m metatest db-export --db metatest.db -o 내보내기.xlsx       DB → 엑셀 내보내기
+  python -m metatest db-export --db metatest.db -o 내보내기.xlsx       DB → 엑셀 내보내기 (--group: 그 그룹만)
+  python -m metatest db-load --db metatest.db --dataset sample        데이터 탑재 (sample=샘플 서버 연습, card=카드사 85개 IF)
+  python -m metatest functional -c config.yaml -x metatest.db --group "샘플 서버 연습"   그룹 하나만 실행
   python -m metatest functional -c config.yaml -x metatest.db --server "샘플 서버 (도커)"   등록된 서버로 대상 변경
 
 DRM: -x에 CSV 폴더를 주면 CSV로 처리하고, --excel-com을 주면 Windows의 Excel로 직접 열어 처리한다.
@@ -36,12 +38,14 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="metatest", description="메타시스템 인터페이스 자동 테스트 툴")
     ap.add_argument("command", choices=["simulate", "generate", "functional", "performance", "failover", "all",
                                                 "burst", "export-load", "export-csv", "import-csv",
-                                                "db-import", "db-export"])
+                                                "db-import", "db-export", "db-load"])
     ap.add_argument("-c", "--config", help="설정 파일 (.yaml/.json)")
     ap.add_argument("-x", "--excel", help="테스트 문서: 엑셀(.xlsx), CSV 폴더, 또는 테스트 DB(.db)")
     ap.add_argument("--db", help="테스트 DB 파일 (.db). -x 대신 써도 된다")
     ap.add_argument("--server", help="테스트 DB에 등록된 서버 이름 (설정 파일의 127.0.0.1·기본 포트를 이 서버 값으로 바꿈)")
     ap.add_argument("--merge", action="store_true", help="db-import: 기존 행을 지우지 않고 같은 ID만 갱신")
+    ap.add_argument("--group", help="테스트 DB의 그룹 이름. 실행: 이 그룹만 / db-import·db-load: 이 그룹으로 넣음 / db-export: 이 그룹만")
+    ap.add_argument("--dataset", choices=["sample", "card"], help="db-load: sample=샘플 서버 연습, card=카드사 85개 인터페이스")
     ap.add_argument("-o", "--out", help="결과를 다른 파일에 저장 (기본: 입력 파일에 덮어쓰고 백업 생성)")
     ap.add_argument("--only", help="수행할 ID만 (쉼표 구분, 예: TC-FEP-001,PT-03)")
     ap.add_argument("--pending", action="store_true", help="2단계: 성공 처리된 케이스는 건너뜀")
@@ -61,7 +65,7 @@ def main(argv=None):
 
     if a.db and not a.excel:
         a.excel = a.db
-    if a.command in ("db-import", "db-export"):
+    if a.command in ("db-import", "db-export", "db-load"):
         from .db import TestDB
         dbp = a.db or "metatest.db"
         db = TestDB(dbp)
@@ -70,11 +74,18 @@ def main(argv=None):
                 if not a.excel or a.excel == dbp:
                     ap.error("-x 가져올 엑셀 파일이 필요합니다")
                 db.backup() if db.count("테스트케이스") else None
-                n = db.import_excel(a.excel, replace=not a.merge)
-                print(f"DB 저장: {dbp} ({', '.join(f'{k} {v}행' for k, v in n.items())})")
+                n = db.import_excel(a.excel, replace=not a.merge, group=a.group or "기본")
+                print(f"DB 저장: {dbp} 그룹 '{a.group or '기본'}' ({', '.join(f'{k} {v}행' for k, v in n.items())})")
+            elif a.command == "db-load":
+                from .datasets import load_dataset
+                if not a.dataset:
+                    ap.error("--dataset sample 또는 card 를 고르세요")
+                db.backup() if db.count("테스트케이스") else None
+                g, n = load_dataset(db, a.dataset, a.group, replace=not a.merge)
+                print(f"탑재: {dbp} 그룹 '{g}' ({', '.join(f'{k} {v}행' for k, v in n.items())})")
             else:
                 out = a.out or os.path.splitext(dbp)[0] + "_내보내기.xlsx"
-                db.export_excel(out)
+                db.export_excel(out, a.group)
                 print(f"엑셀 저장: {out}")
         finally:
             db.close()
@@ -126,7 +137,7 @@ def main(argv=None):
     from .backends import DrmError
     from .db import DbBook, is_db_path
     try:
-        book = DbBook(a.excel) if is_db_path(a.excel) else Book(a.excel, com=a.excel_com)
+        book = DbBook(a.excel, a.group) if is_db_path(a.excel) else Book(a.excel, com=a.excel_com)
     except DrmError as e:
         print(e, file=sys.stderr)
         return 2
@@ -176,7 +187,7 @@ def run_steps(a, cfg, book):
             summ["장애복구"] = [{"id": p["id"], "대사": p["match"]} for p in st["failover"]]
         if "generate" in st:
             summ["생성"] = st["generate"]["added"]
-        rid = db.add_run(a.command, cfg.get("_server"), report["started"].replace("T", " "))
+        rid = db.add_run(a.command, cfg.get("_server"), report["started"].replace("T", " "), a.group)
         fails = summ.get("기능", {}).get("실패", 0) + sum(1 for p in summ.get("장애복구", []) if p["대사"] == "불일치")
         db.finish_run(rid, "실패 있음" if fails else "완료", summ, path)
     return 0

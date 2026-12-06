@@ -26,6 +26,27 @@ python -m metatest db-export --db metatest.db -o 결과.xlsx               DB �
 `--server`를 주면 설정 파일 안의 `127.0.0.1`과 기본 포트(9100·9101·9102·9200·9201)를 DB에 등록된 그 서버의 호스트·포트로 바꿔 씁니다.
 `-x`에 엑셀(.xlsx)이나 CSV 폴더를 주면 예전처럼 엑셀을 직접 읽고 씁니다(아래).
 
+### 테스트 그룹 · 데이터 탑재 · 전체 삭제
+
+데이터는 **테스트 그룹**(묶음)으로 나뉩니다. 같은 TC ID도 그룹이 다르면 따로 저장되고, 기준값도 그룹마다 따로 둘 수 있습니다.
+GUI 위쪽 '테스트 그룹'에서 고른 그룹으로 표·실행·결과가 바뀌고, '🗂 테스트 그룹' 메뉴에서 만들기·이름 바꾸기·삭제, 줄 옮기기를 합니다.
+
+준비된 데이터는 **탑재** 버튼으로 넣습니다 (새 DB는 비어 있음).
+
+| 데이터 | 그룹 | 내용 |
+| --- | --- | --- |
+| `sample` 샘플 서버 연습 | 샘플 서버 연습 | 샘플 서버 동작에 맞춘 인터페이스 4개, 케이스 23개, 성능 6개, 장애·복구 5개 (TC-SMP-X99는 일부러 실패) |
+| `card` 카드사 FEP·EAI 85개 | 카드사 FEP·EAI 85개 | `samples/카드사_테스트시트_85IF.xlsx` 인터페이스 85개, 케이스 331건, 성능 10개, 장애·복구 12개 |
+
+```
+python -m metatest db-load --dataset sample --db metatest.db                  탑재 (그 그룹만 백업 후 교체)
+python -m metatest functional -c config.sample-server.yaml -x metatest.db --group "샘플 서버 연습"
+python -m metatest db-import -x 내시트.xlsx --db metatest.db --group "2차 통합"   엑셀을 그룹으로 가져오기
+python -m metatest db-export --db metatest.db --group "샘플 서버 연습" -o 결과.xlsx
+```
+`--group`을 빼면 모든 그룹이 대상입니다. GUI의 '데이터 전체 삭제'(지금 그룹 / 모든 그룹)는 `삭제`를 입력해야 실행되고, 지우기 전에 `metatest_백업_날짜.db`를 만듭니다. 서버 목록과 기본 기준값은 남습니다.
+예전 DB를 열면 기존 데이터는 '기본' 그룹으로 옮겨집니다.
+
 ## 엑셀을 직접 쓰는 방식 (예전 방식, 계속 지원)
 
 1. Claude 시트(테스트 케이스·결함 관리대장)를 **.xlsx로 내려받습니다** (시트 화면의 다운로드).
@@ -91,6 +112,7 @@ python metatest_gui.py        (Windows: gui.bat 더블클릭)
 
 ![단계별 진행](docs/gui_단계별진행.png)
 ![테스트 데이터](docs/gui_테스트데이터.png)
+![테스트 그룹](docs/gui_테스트그룹.png)
 ![1건 보내 보기](docs/gui_단건전송.png)
 
 ## 샘플 FEP·EAI 서버 (Spring Boot)

@@ -80,6 +80,17 @@ def num(v, default=None):
         return default
 
 
+GROUP_COL = "그룹"
+DEFAULT_GROUP = "기본"
+
+
+def _gw(group, prefix="WHERE"):
+    """그룹 조건절. group이 None이면 전체."""
+    if group is None:
+        return "", ()
+    return f"{prefix} COALESCE({q(GROUP_COL)}, '')=?", (group,)
+
+
 class TestDB:
     def __init__(self, path):
         self.path = os.path.abspath(path)
@@ -96,19 +107,36 @@ class TestDB:
     # ------------------------------------------------------------ 구조
     def _schema(self):
         c = self.con
-        c.execute("CREATE TABLE IF NOT EXISTS _settings (시트 TEXT, 항목 TEXT, 값, 순서 INTEGER, PRIMARY KEY (시트, 항목))")
-        c.execute("CREATE TABLE IF NOT EXISTS _servers (_row INTEGER PRIMARY KEY, " + ", ".join(f"{q(x)}" for x in SERVER_COLS) + ")")
-        c.execute("CREATE TABLE IF NOT EXISTS _runs (_row INTEGER PRIMARY KEY, 시작 TEXT, 종료 TEXT, 작업 TEXT, 대상 서버 TEXT, "
-                  "결과 TEXT, 요약 TEXT, 보고서 TEXT)".replace("대상 서버", q("대상 서버")))
+        cols = [r[1] for r in c.execute("PRAGMA table_info(_settings)")]
+        if cols and GROUP_COL not in cols:           # 예전 DB: 기준값을 그룹별로 옮김
+            c.execute("ALTER TABLE _settings RENAME TO _settings_old")
+        c.execute(f"CREATE TABLE IF NOT EXISTS _settings ({q(GROUP_COL)} TEXT, 시트 TEXT, 항목 TEXT, 값, 순서 INTEGER, "
+                  f"PRIMARY KEY ({q(GROUP_COL)}, 시트, 항목))")
+        if cols and GROUP_COL not in cols:
+            c.execute("INSERT INTO _settings SELECT '', 시트, 항목, 값, 순서 FROM _settings_old")
+            c.execute("DROP TABLE _settings_old")
+        c.execute("CREATE TABLE IF NOT EXISTS _servers (_row INTEGER PRIMARY KEY, " + ", ".join(q(x) for x in SERVER_COLS) + ")")
+        c.execute(f"CREATE TABLE IF NOT EXISTS _runs (_row INTEGER PRIMARY KEY, 시작 TEXT, 종료 TEXT, 작업 TEXT, {q('대상 서버')} TEXT, "
+                  "결과 TEXT, 요약 TEXT, 보고서 TEXT)")
+        if GROUP_COL not in [r[1] for r in c.execute("PRAGMA table_info(_runs)")]:
+            c.execute(f"ALTER TABLE _runs ADD COLUMN {q(GROUP_COL)} TEXT")
         c.execute("CREATE TABLE IF NOT EXISTS _meta (k TEXT PRIMARY KEY, v)")
-        for sheet, (_, cols, _) in SHEETS.items():
-            c.execute(f"CREATE TABLE IF NOT EXISTS {q(sheet)} (_row INTEGER PRIMARY KEY, " + ", ".join(q(x) for x in cols) + ")")
+        c.execute("CREATE TABLE IF NOT EXISTS _groups (이름 TEXT PRIMARY KEY, 설명 TEXT, 만든날 TEXT, 순서 INTEGER)")
+        orphan = 0
+        for sheet, (_, cols_, _) in SHEETS.items():
+            c.execute(f"CREATE TABLE IF NOT EXISTS {q(sheet)} (_row INTEGER PRIMARY KEY, {q(GROUP_COL)}, " + ", ".join(q(x) for x in cols_) + ")")
+            if GROUP_COL not in self.columns(sheet):
+                c.execute(f"ALTER TABLE {q(sheet)} ADD COLUMN {q(GROUP_COL)}")
+            orphan += c.execute(f"UPDATE {q(sheet)} SET {q(GROUP_COL)}=? WHERE COALESCE({q(GROUP_COL)}, '')=''",
+                                (DEFAULT_GROUP,)).rowcount
+        if orphan:                                    # 그룹 기능 이전 데이터는 '기본' 그룹으로
+            self.create_group(DEFAULT_GROUP, "그룹 기능 이전에 만든 데이터", commit=False)
         c.commit()
 
     def seed_defaults(self):
         for sheet, items in DEFAULT_SETTINGS.items():
             for i, (k, v) in enumerate(items):
-                self.con.execute("INSERT OR IGNORE INTO _settings VALUES (?,?,?,?)", (sheet, k, v, i))
+                self.con.execute("INSERT OR IGNORE INTO _settings VALUES ('',?,?,?,?)", (sheet, k, v, i))
         if not self.con.execute("SELECT COUNT(*) FROM _servers").fetchone()[0]:
             for s in DEFAULT_SERVERS:
                 self.save_server(None, {**{"호스트": "127.0.0.1"}, **DEFAULT_PORTS, **s})
@@ -124,10 +152,79 @@ class TestDB:
     def sheets(self):
         return list(SHEET_ORDER)
 
+    # ------------------------------------------------------------ 그룹
+    def groups(self):
+        """[{이름, 설명, 만든날, 인터페이스, 케이스, 성공, 실패, 성능, 장애복구, 결함}]"""
+        names = [r for r in self.con.execute("SELECT 이름, 설명, 만든날 FROM _groups ORDER BY 순서, 이름")]
+        known = {n for n, _, _ in names}
+        for sheet in SHEET_ORDER:                    # 표에만 있는 그룹 이름도 보여 준다
+            for (g,) in self.con.execute(f"SELECT DISTINCT {q(GROUP_COL)} FROM {q(sheet)}"):
+                if g and g not in known:
+                    names.append((g, None, None))
+                    known.add(g)
+        out = []
+        for n, desc, made in names:
+            s = self.summary(n)
+            out.append({"이름": n, "설명": desc, "만든날": made, "인터페이스": s["인터페이스"], "케이스": s["케이스"],
+                        "성공": s["성공"], "실패": s["실패"], "성능": s["성능"], "장애복구": s["장애복구"], "결함": s["결함"],
+                        "열린 결함": s["열린 결함"]})
+        return out
+
+    def group_names(self):
+        return [g["이름"] for g in self.groups()]
+
+    def create_group(self, name, desc=None, commit=True):
+        order = self.con.execute("SELECT COALESCE(MAX(순서), 0) + 1 FROM _groups").fetchone()[0]
+        self.con.execute("INSERT OR IGNORE INTO _groups VALUES (?,?,?,?)", (name, desc, dt.date.today().isoformat(), order))
+        if desc is not None:
+            self.con.execute("UPDATE _groups SET 설명=? WHERE 이름=?", (desc, name))
+        if commit:
+            self.con.commit()
+
+    def rename_group(self, old, new, desc=None):
+        if old != new:
+            if new in self.group_names():
+                raise ValueError(f"'{new}' 그룹이 이미 있습니다")
+            for t in SHEET_ORDER + ["_runs"]:
+                self.con.execute(f"UPDATE {q(t)} SET {q(GROUP_COL)}=? WHERE {q(GROUP_COL)}=?", (new, old))
+            self.con.execute(f"UPDATE _settings SET {q(GROUP_COL)}=? WHERE {q(GROUP_COL)}=?", (new, old))
+            self.con.execute("UPDATE _groups SET 이름=? WHERE 이름=?", (new, old))
+        self.create_group(new, desc, commit=False)
+        self.con.commit()
+
+    def delete_group(self, name):
+        """그룹과 그 그룹의 모든 데이터·기준값을 지운다."""
+        for sheet in SHEET_ORDER:
+            self.con.execute(f"DELETE FROM {q(sheet)} WHERE {q(GROUP_COL)}=?", (name,))
+        self.con.execute(f"DELETE FROM _settings WHERE {q(GROUP_COL)}=?", (name,))
+        self.con.execute("DELETE FROM _groups WHERE 이름=?", (name,))
+        self.con.commit()
+
+    def move_rows(self, sheet, rowids, group):
+        self.create_group(group, commit=False)
+        self.con.executemany(f"UPDATE {q(sheet)} SET {q(GROUP_COL)}=? WHERE _row=?", [(group, r) for r in rowids])
+        self.con.commit()
+
+    def clear_data(self, group=None):
+        """group=None: 테스트 데이터 전부(표 5개·그룹·그룹 기준값·실행 이력). 서버 목록과 기본 기준값은 남긴다."""
+        n = 0
+        for sheet in SHEET_ORDER:
+            w, a = _gw(group)
+            n += self.con.execute(f"DELETE FROM {q(sheet)} {w}", a).rowcount
+        if group is None:
+            self.con.execute(f"DELETE FROM _settings WHERE {q(GROUP_COL)}<>''")
+            self.con.execute("DELETE FROM _groups")
+            self.con.execute("DELETE FROM _runs")
+        self.con.commit()
+        return n
+
     # ------------------------------------------------------------ 행
-    def rows(self, sheet, where=""):
+    def rows(self, sheet, where="", args=(), group=None):
         cols = self.columns(sheet)
-        cur = self.con.execute(f"SELECT _row, {', '.join(q(c) for c in cols)} FROM {q(sheet)} {where} ORDER BY _row")
+        if group is not None:
+            gw, ga = _gw(group, "AND" if where else "WHERE")
+            where, args = f"{where} {gw}", tuple(args) + ga
+        cur = self.con.execute(f"SELECT _row, {', '.join(q(c) for c in cols)} FROM {q(sheet)} {where} ORDER BY _row", args)
         return cols, [dict(zip(["_row"] + cols, r)) for r in cur]
 
     def get_row(self, sheet, rowid):
@@ -148,6 +245,8 @@ class TestDB:
         elif values:
             self.con.execute(f"UPDATE {q(sheet)} SET {', '.join(q(c) + '=?' for c in values)} WHERE _row=?",
                              list(values.values()) + [rowid])
+        if values.get(GROUP_COL):
+            self.create_group(values[GROUP_COL], commit=False)
         if commit:
             self.con.commit()
         return rowid
@@ -156,28 +255,40 @@ class TestDB:
         self.con.executemany(f"DELETE FROM {q(sheet)} WHERE _row=?", [(r,) for r in rowids])
         self.con.commit()
 
-    def key_exists(self, sheet, key_value, exclude_row=None):
+    def key_exists(self, sheet, key_value, exclude_row=None, group=None):
+        """같은 그룹 안에서 키가 겹치는지 (그룹이 다르면 같은 ID를 써도 된다)."""
         key = SHEETS[sheet][0]
-        r = self.con.execute(f"SELECT _row FROM {q(sheet)} WHERE {q(key)}=? AND _row IS NOT ?", (key_value, exclude_row)).fetchone()
+        gw, ga = _gw(group, "AND")
+        r = self.con.execute(f"SELECT _row FROM {q(sheet)} WHERE {q(key)}=? AND _row IS NOT ? {gw}",
+                             (key_value, exclude_row) + ga).fetchone()
         return r is not None
 
-    def count(self, sheet, where="", args=()):
+    def count(self, sheet, where="", args=(), group=None):
+        if group is not None:
+            gw, ga = _gw(group, "AND" if where else "WHERE")
+            where, args = f"{where} {gw}", tuple(args) + ga
         return self.con.execute(f"SELECT COUNT(*) FROM {q(sheet)} {where}", args).fetchone()[0]
 
-    # ------------------------------------------------------------ 기준값
-    def settings(self, sheet):
-        return [(k, v) for k, v in self.con.execute("SELECT 항목, 값 FROM _settings WHERE 시트=? ORDER BY 순서, 항목", (sheet,))]
+    # ------------------------------------------------------------ 기준값 (그룹별, 없으면 기본값)
+    def settings(self, sheet, group=None):
+        base = {k: (v, o) for k, v, o in self.con.execute(
+            f"SELECT 항목, 값, 순서 FROM _settings WHERE {q(GROUP_COL)}='' AND 시트=?", (sheet,))}
+        if group:
+            for k, v, o in self.con.execute(f"SELECT 항목, 값, 순서 FROM _settings WHERE {q(GROUP_COL)}=? AND 시트=?", (group, sheet)):
+                base[k] = (v, o)
+        return [(k, v) for k, (v, o) in sorted(base.items(), key=lambda x: (x[1][1] if x[1][1] is not None else 99, x[0]))]
 
-    def set_setting(self, sheet, key, value, order=None):
+    def set_setting(self, sheet, key, value, order=None, group=None):
+        g = group or ""
         if order is None:
-            order = self.con.execute("SELECT COALESCE(MAX(순서), -1) + 1 FROM _settings WHERE 시트=?", (sheet,)).fetchone()[0]
-            old = self.con.execute("SELECT 순서 FROM _settings WHERE 시트=? AND 항목=?", (sheet, key)).fetchone()
-            order = old[0] if old else order
-        self.con.execute("INSERT OR REPLACE INTO _settings VALUES (?,?,?,?)", (sheet, key, _plain(value), order))
+            old = self.con.execute("SELECT 순서 FROM _settings WHERE 시트=? AND 항목=? ORDER BY " + q(GROUP_COL), (sheet, key)).fetchone()
+            order = old[0] if old else self.con.execute("SELECT COALESCE(MAX(순서), -1) + 1 FROM _settings WHERE 시트=?",
+                                                        (sheet,)).fetchone()[0]
+        self.con.execute("INSERT OR REPLACE INTO _settings VALUES (?,?,?,?,?)", (g, sheet, key, _plain(value), order))
         self.con.commit()
 
-    def setting(self, sheet, *keywords, default=None):
-        for k, v in self.settings(sheet):
+    def setting(self, sheet, *keywords, default=None, group=None):
+        for k, v in self.settings(sheet, group):
             if all(w in k for w in keywords):
                 return v
         return default
@@ -205,9 +316,9 @@ class TestDB:
         self.con.commit()
 
     # ------------------------------------------------------------ 실행 이력
-    def add_run(self, job, server, started):
-        rid = self.con.execute(f"INSERT INTO _runs (시작, 작업, {q('대상 서버')}, 결과) VALUES (?,?,?,?)",
-                               (started, job, server, "실행 중")).lastrowid
+    def add_run(self, job, server, started, group=None):
+        rid = self.con.execute(f"INSERT INTO _runs (시작, 작업, {q('대상 서버')}, 결과, {q(GROUP_COL)}) VALUES (?,?,?,?,?)",
+                               (started, job, server, "실행 중", group)).lastrowid
         self.con.commit()
         return rid
 
@@ -217,9 +328,11 @@ class TestDB:
                           json.dumps(summary, ensure_ascii=False, default=str), report, rid))
         self.con.commit()
 
-    def runs(self, limit=50):
-        cur = self.con.execute(f"SELECT _row, 시작, 종료, 작업, {q('대상 서버')}, 결과, 요약, 보고서 FROM _runs ORDER BY _row DESC LIMIT ?", (limit,))
-        return [dict(zip(["_row", "시작", "종료", "작업", "대상 서버", "결과", "요약", "보고서"], r)) for r in cur]
+    def runs(self, limit=50, group=None):
+        gw, ga = _gw(group)
+        cur = self.con.execute(f"SELECT _row, 시작, 종료, 작업, {q('대상 서버')}, 결과, 요약, 보고서, {q(GROUP_COL)} FROM _runs {gw} "
+                               "ORDER BY _row DESC LIMIT ?", ga + (limit,))
+        return [dict(zip(["_row", "시작", "종료", "작업", "대상 서버", "결과", "요약", "보고서", "그룹"], r)) for r in cur]
 
     def meta(self, k, default=None):
         r = self.con.execute("SELECT v FROM _meta WHERE k=?", (k,)).fetchone()
@@ -230,57 +343,55 @@ class TestDB:
         self.con.commit()
 
     # ------------------------------------------------------------ 현황
-    def summary(self):
-        """전역 상태 표시용 숫자들."""
+    def summary(self, group=None):
+        """전역 상태 표시용 숫자들. group=None이면 전체."""
         s = {}
-        s["인터페이스"] = self.count(SHEET_IFS, f"WHERE COALESCE({q('인터페이스 ID')},'') NOT IN ('') AND {q('인터페이스 ID')} NOT LIKE '[%'")
-        s["케이스"] = self.count(SHEET_CASES, f"WHERE COALESCE({q('TC ID')},'')<>''")
+        c = lambda sh, w="", a=(): self.count(sh, w, a, group)  # noqa: E731
+        s["인터페이스"] = c(SHEET_IFS, f"WHERE COALESCE({q('인터페이스 ID')},'')<>'' AND {q('인터페이스 ID')} NOT LIKE '[%'")
+        s["케이스"] = c(SHEET_CASES, f"WHERE COALESCE({q('TC ID')},'')<>''")
         for k in ("성공", "실패"):
-            s[k] = self.count(SHEET_CASES, f"WHERE {q('수행 결과')}=?", (k,))
+            s[k] = c(SHEET_CASES, f"WHERE {q('수행 결과')}=?", (k,))
         s["미수행"] = s["케이스"] - s["성공"] - s["실패"]
-        s["열린 결함"] = self.count(SHEET_DEFECTS, f"WHERE COALESCE({q('결함 ID')},'')<>'' AND COALESCE(상태,'') NOT IN ('종료', '취소')")
-        s["결함"] = self.count(SHEET_DEFECTS, f"WHERE COALESCE({q('결함 ID')},'')<>''")
+        s["열린 결함"] = c(SHEET_DEFECTS, f"WHERE COALESCE({q('결함 ID')},'')<>'' AND COALESCE(상태,'') NOT IN ('종료', '취소')")
+        s["결함"] = c(SHEET_DEFECTS, f"WHERE COALESCE({q('결함 ID')},'')<>''")
         for sheet, name in ((SHEET_PERF, "성능"), (SHEET_DR, "장애복구")):
-            s[name + " 적합"] = self.count(sheet, "WHERE 판정='적합'")
-            s[name + " 부적합"] = self.count(sheet, "WHERE 판정='부적합'")
-            s[name] = self.count(sheet, f"WHERE COALESCE({q('시나리오 ID')},'')<>''")
+            s[name + " 적합"] = c(sheet, "WHERE 판정='적합'")
+            s[name + " 부적합"] = c(sheet, "WHERE 판정='부적합'")
+            s[name] = c(sheet, f"WHERE COALESCE({q('시나리오 ID')},'')<>''")
         return s
 
     def refresh_derived(self):
-        """엑셀에서는 수식이던 칸(판정·커버리지 등)을 다시 계산한다."""
+        """엑셀에서는 수식이던 칸(판정·커버리지 등)을 다시 계산한다 (그룹마다 그 그룹의 기준값으로)."""
         c = self.con
-        # 인터페이스별 케이스 수·성공 수·커버리지
         stats = {}
-        for iid, res in c.execute(f"SELECT {q('인터페이스 ID')}, {q('수행 결과')} FROM {q(SHEET_CASES)}"):
-            a = stats.setdefault(str(iid), [0, 0])
+        for g, iid, res in c.execute(f"SELECT {q(GROUP_COL)}, {q('인터페이스 ID')}, {q('수행 결과')} FROM {q(SHEET_CASES)}"):
+            a = stats.setdefault((g, str(iid)), [0, 0])
             a[0] += 1
             a[1] += res == "성공"
-        for rowid, iid in c.execute(f"SELECT _row, {q('인터페이스 ID')} FROM {q(SHEET_IFS)}").fetchall():
-            n, ok = stats.get(str(iid), [0, 0])
+        for rowid, g, iid in c.execute(f"SELECT _row, {q(GROUP_COL)}, {q('인터페이스 ID')} FROM {q(SHEET_IFS)}").fetchall():
+            n, ok = stats.get((g, str(iid)), [0, 0])
             c.execute(f"UPDATE {q(SHEET_IFS)} SET {q('케이스 수')}=?, {q('성공 수')}=?, 커버리지=? WHERE _row=?",
                       (n, ok, round(ok / n, 3) if n else None, rowid))
-        # 성능 판정
-        target = num(self.setting(SHEET_PERF, "목표", "TPS"), 0)
-        lim = [num(self.setting(SHEET_PERF, *k)) for k in (("평균",), ("95%",), ("오류율",), ("CPU",))]
         for row in self.rows(SHEET_PERF)[1]:
+            g = row.get(GROUP_COL)
+            target = num(self.setting(SHEET_PERF, "목표", "TPS", group=g), 0)
+            lim = [num(self.setting(SHEET_PERF, *k, group=g)) for k in (("평균",), ("95%",), ("오류율",), ("CPU",))]
             meas = [num(row.get(k)) for k in ("측정 TPS", "평균 응답 (ms)", "95% 응답 (ms)", "오류율", "CPU 최대")]
             level = num(row.get("부하 수준 (목표 대비)"))
             if all(m is None for m in meas):
                 verdict = "미측정"
             else:
-                ok = all(m is None or l is None or m <= l for m, l in zip(meas[1:], lim))
-                verdict = "적합" if ok else "부적합"
+                verdict = "적합" if all(m is None or lm is None or m <= lm for m, lm in zip(meas[1:], lim)) else "부적합"
             c.execute(f"UPDATE {q(SHEET_PERF)} SET 판정=?, {q('부하 TPS')}=? WHERE _row=?",
                       (verdict, round(target * level, 1) if level is not None and target else row.get("부하 TPS"), row["_row"]))
-        # 장애복구 판정
-        allow = num(self.setting(SHEET_DR, "허용", "시간"), 30)
         for row in self.rows(SHEET_DR)[1]:
-            g, h, i, j, k, l = (num(row.get(x)) for x in ("장애 시점 거래 수", "상태 확정 건수", "상태 불명 건수", "중복 처리 건수",
-                                                         "유실 건수", "절체·복구 시간 (초)"))
-            if all(x is None for x in (g, h, i, j, k, l)):
+            allow = num(self.setting(SHEET_DR, "허용", "시간", group=row.get(GROUP_COL)), 30)
+            g_, h, i, j, k, l_ = (num(row.get(x)) for x in ("장애 시점 거래 수", "상태 확정 건수", "상태 불명 건수", "중복 처리 건수",
+                                                           "유실 건수", "절체·복구 시간 (초)"))
+            if all(x is None for x in (g_, h, i, j, k, l_)):
                 verdict = "미측정"
             else:
-                ok = h == g and not i and not j and not k and (l or 0) <= allow and row.get("대사 결과") == "일치"
+                ok = h == g_ and not i and not j and not k and (l_ or 0) <= allow and row.get("대사 결과") == "일치"
                 verdict = "적합" if ok else "부적합"
             c.execute(f"UPDATE {q(SHEET_DR)} SET 판정=? WHERE _row=?", (verdict, row["_row"]))
         c.commit()
@@ -288,6 +399,10 @@ class TestDB:
     def backup(self):
         stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
         dst = os.path.splitext(self.path)[0] + f"_백업_{stamp}.db"
+        n = 2
+        while os.path.exists(dst):                   # 같은 초에 두 번 백업해도 덮어쓰지 않음
+            dst = os.path.splitext(self.path)[0] + f"_백업_{stamp}_{n}.db"
+            n += 1
         self.con.commit()
         b = sqlite3.connect(dst)
         self.con.backup(b)
@@ -299,11 +414,13 @@ class TestDB:
         self.con.close()
 
     # ------------------------------------------------------------ 엑셀
-    def import_excel(self, xlsx, replace=True, log=print):
-        """엑셀(.xlsx 또는 CSV 폴더)의 5개 시트를 DB로 가져온다. replace=True면 기존 행을 지운다."""
+    def import_excel(self, xlsx, replace=True, log=print, group=DEFAULT_GROUP):
+        """엑셀(.xlsx 또는 CSV 폴더)의 5개 시트를 DB의 한 그룹으로 가져온다.
+        replace=True면 그 그룹의 기존 행을 지우고, False면 같은 ID만 엑셀 값으로 고친다."""
         from .excel_io import Book
         book = Book(xlsx)
         done = {}
+        self.create_group(group, commit=False)
         try:
             for sheet in SHEET_ORDER:
                 if not book.has_sheet(sheet):
@@ -315,21 +432,20 @@ class TestDB:
                     log(f"  {sheet}: 건너뜀 ({e})")
                     continue
                 if replace:
-                    self.con.execute(f"DELETE FROM {q(sheet)}")
+                    self.con.execute(f"DELETE FROM {q(sheet)} WHERE {q(GROUP_COL)}=?", (group,))
                 n = 0
                 for r in t.rows():
-                    vals = {h: t.get(r, h) for h in t.cols}
+                    vals = {h: t.get(r, h) for h in t.cols if h != GROUP_COL}
                     if not str(vals.get(key) or "").strip():
                         continue
-                    if not replace:
-                        old = self.con.execute(f"SELECT _row FROM {q(sheet)} WHERE {q(key)}=?", (str(vals[key]),)).fetchone()
-                        self.save_row(sheet, old[0] if old else None, vals, commit=False)
-                    else:
-                        self.save_row(sheet, None, vals, commit=False)
+                    vals[GROUP_COL] = group
+                    old = None if replace else self.con.execute(
+                        f"SELECT _row FROM {q(sheet)} WHERE {q(key)}=? AND {q(GROUP_COL)}=?", (str(vals[key]), group)).fetchone()
+                    self.save_row(sheet, old[0] if old else None, vals, commit=False)
                     n += 1
                 for k, v in book.inputs(sheet, t.header_row).items():
-                    if v is not None and not str(k).endswith(("시나리오", "기준 (예시값, 고객사 협의 후 수정)")):
-                        self.set_setting(sheet, k, v)
+                    if v is not None and "기준 (예시값" not in str(k) and not str(k).endswith("시나리오"):
+                        self.set_setting(sheet, k, v, group=group)
                 done[sheet] = n
                 log(f"  {sheet}: {n}행")
         finally:
@@ -338,8 +454,25 @@ class TestDB:
         self.refresh_derived()
         return done
 
-    def export_excel(self, xlsx):
-        """DB 내용을 새 엑셀 파일로 내보낸다 (시트 5개 + 요약 + 실행이력)."""
+    def load_rows(self, group, data, settings=None, desc=None, replace=True):
+        """{표: [행 dict]} 를 한 그룹으로 넣는다 (데이터 탑재용)."""
+        self.create_group(group, desc, commit=False)
+        done = {}
+        for sheet, rows in data.items():
+            if replace:
+                self.con.execute(f"DELETE FROM {q(sheet)} WHERE {q(GROUP_COL)}=?", (group,))
+            for r in rows:
+                self.save_row(sheet, None, {**r, GROUP_COL: group}, commit=False)
+            done[sheet] = len(rows)
+        for sheet, items in (settings or {}).items():
+            for k, v in items:
+                self.set_setting(sheet, k, v, group=group)
+        self.con.commit()
+        self.refresh_derived()
+        return done
+
+    def export_excel(self, xlsx, group=None):
+        """DB 내용을 새 엑셀 파일로 내보낸다 (시트 5개 + 요약 + 실행이력). group을 주면 그 그룹만."""
         import openpyxl
         from openpyxl.styles import Alignment, Font, PatternFill
         self.refresh_derived()
@@ -349,31 +482,33 @@ class TestDB:
         head = Font(bold=True, color="FFFFFF")
         fill = PatternFill("solid", fgColor="1565C0")
         ws.append(["항목", "값"])
-        for k, v in self.summary().items():
+        ws.append(["그룹", group or "전체"])
+        for k, v in self.summary(group).items():
             ws.append([k, v])
         ws.append(["내보낸 시각", dt.datetime.now().strftime("%Y-%m-%d %H:%M")])
         for sheet in SHEET_ORDER:
             w = wb.create_sheet(sheet)
-            st = self.settings(sheet)
+            st = self.settings(sheet, group)
             for k, v in st:
                 w.append([k, v])
             if st:
                 w.append([])
-            cols, rows = self.rows(sheet)
+            cols, rows = self.rows(sheet, group=group)
+            cols = [c for c in cols if c != GROUP_COL] + ([GROUP_COL] if group is None else [])
             w.append(cols)
             hr = w.max_row
-            for c in range(1, len(cols) + 1):
-                w.cell(hr, c).font, w.cell(hr, c).fill = head, fill
+            for ci in range(1, len(cols) + 1):
+                w.cell(hr, ci).font, w.cell(hr, ci).fill = head, fill
             for r in rows:
-                w.append([r[c] for c in cols])
+                w.append([r.get(c) for c in cols])
             for i, c in enumerate(cols, 1):
-                width = max([len(str(c))] + [min(len(str(r[c] or "")), 50) for r in rows[:200]]) + 2
+                width = max([len(str(c))] + [min(len(str(r.get(c) or "")), 50) for r in rows[:200]]) + 2
                 w.column_dimensions[openpyxl.utils.get_column_letter(i)].width = min(width * 1.3, 60)
             w.freeze_panes = w.cell(hr + 1, 1)
         w = wb.create_sheet("실행이력")
-        w.append(["시작", "종료", "작업", "대상 서버", "결과", "요약"])
-        for r in self.runs(500):
-            w.append([r["시작"], r["종료"], r["작업"], r["대상 서버"], r["결과"], r["요약"]])
+        w.append(["시작", "종료", "작업", "그룹", "대상 서버", "결과", "요약"])
+        for r in self.runs(500, group):
+            w.append([r["시작"], r["종료"], r["작업"], r["그룹"], r["대상 서버"], r["결과"], r["요약"]])
         for wsx in wb.worksheets:
             for row in wsx.iter_rows():
                 for cell in row:
@@ -386,18 +521,18 @@ class TestDB:
 
 # ====================================================================== 자동화 모듈용 Book/Table
 class DbTable:
-    """excel_io.Table과 같은 모양. 행 번호 = DB의 _row."""
+    """excel_io.Table과 같은 모양. 행 번호 = DB의 _row. group을 주면 그 그룹의 행만 보이고, 새 행은 그 그룹에 들어간다.
+    결함관리대장은 결함 ID로 찾아야 하므로 그룹과 관계없이 모든 행을 본다(새 결함은 그 그룹으로 등록)."""
 
-    def __init__(self, db, sheet):
-        self.db, self.sheet = db, sheet
+    def __init__(self, db, sheet, group=None):
+        self.db, self.sheet, self.group = db, sheet, group
         self.key = SHEETS.get(sheet, (None,))[0]
         self.header_row = 0
-        self._load()
-
-    def _load(self):
         cols = self.db.columns(self.sheet)
         self.cols = {c: i + 1 for i, c in enumerate(cols)}
-        self.data = {r["_row"]: r for r in self.db.rows(self.sheet)[1]}
+        view = None if sheet == SHEET_DEFECTS else group
+        self.data = {r["_row"]: r for r in self.db.rows(self.sheet, group=view)[1]}
+        self._all_max = self.db.con.execute(f"SELECT COALESCE(MAX(_row), 0) FROM {q(sheet)}").fetchone()[0]
 
     def col(self, name, required=True):
         c = self.cols.get(name)
@@ -420,7 +555,7 @@ class DbTable:
                 yield r
 
     def last_row(self):
-        return max(self.data, default=0)
+        return max([self._all_max] + list(self.data))
 
     def get(self, r, name, default=None):
         v = self.data.get(r, {}).get(name)
@@ -429,25 +564,29 @@ class DbTable:
     def set(self, r, name, value):
         self.ensure_col(name)
         value = _plain(value)
-        self.db.save_row(self.sheet, r, {name: value}, commit=False)
-        self.data.setdefault(r, {"_row": r})[name] = value
+        vals = {name: value}
+        if r not in self.data and self.group:
+            vals[GROUP_COL] = self.group
+        self.db.save_row(self.sheet, r, vals, commit=False)
+        self.data.setdefault(r, {"_row": r}).update(vals)
+        self._all_max = max(self._all_max, r)
 
 
 class DbBook:
     kind = "db"
 
-    def __init__(self, path):
-        self.path = path
+    def __init__(self, path, group=None):
+        self.path, self.group = path, group
         self.db = TestDB(path)
 
     def has_sheet(self, name):
         return name in SHEETS
 
     def table(self, sheet, first_header=None):
-        return DbTable(self.db, sheet)
+        return DbTable(self.db, sheet, self.group)
 
     def inputs(self, sheet, until_row=None):
-        return dict(self.db.settings(sheet))
+        return dict(self.db.settings(sheet, self.group))
 
     def save(self, out_path=None, backup=True):
         self.db.con.commit()

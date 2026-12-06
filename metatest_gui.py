@@ -31,6 +31,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 from metatest import helpdocs  # noqa: E402
 from metatest import db as DB  # noqa: E402
+from metatest import datasets as DS  # noqa: E402
 from metatest.gui_common import (COLORS, FRIENDLY, SHEET_HELP, Grid, Proc, RowDialog, State, admin_send,  # noqa: E402
                                  ai_available, chatbot_system, offline_answer, port_open, row_tag, search_help, tip)
 
@@ -58,7 +59,9 @@ CMD_HELP = {
 }
 JOB_NAMES = {"generate": "케이스 자동 만들기", "functional": "기능 테스트", "performance": "성능 테스트", "failover": "장애·복구 테스트",
              "all": "전체 테스트", "burst": "동시 발사", "export-load": "부하 스크립트 만들기"}
-PAGES = [("wizard", "🏠  단계별 진행"), ("data", "📋  테스트 데이터"), ("server", "🖥  서버"), ("single", "✉  1건 보내 보기"),
+ALL_GROUPS = "(모든 그룹)"
+PAGES = [("wizard", "🏠  단계별 진행"), ("data", "📋  테스트 데이터"), ("groups", "🗂  테스트 그룹"), ("server", "🖥  서버"),
+         ("single", "✉  1건 보내 보기"),
          ("results", "📊  결과·로그"), ("help", "❓  도움말·챗봇")]
 
 
@@ -66,8 +69,10 @@ class App(tk.Tk):
     def __init__(self, db_path=None):
         super().__init__()
         self.title("metatest – 인터페이스 테스트 도우미")
-        self.geometry("1320x900")
-        self.minsize(1100, 720)
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        w, h = min(1320, sw - 40), min(900, sh - 90)
+        self.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 3)}")
+        self.minsize(min(980, w), min(620, h))
         self._setup_style()
         self.out_q, self.ui_q = queue.Queue(), queue.Queue()
         self.servers_running, self.job, self.job_t0 = {}, None, None
@@ -76,7 +81,8 @@ class App(tk.Tk):
         self.s = self._load_settings()
         self.v_model = tk.StringVar(value=self.s.get("model") or DEFAULT_MODEL)
         self.v_txn = tk.StringVar()
-        self.st = State(mode=self.s.get("mode_level", "초보"), job=None, ready="확인 중", ports={}, summary={}, last_run=None)
+        self.st = State(mode=self.s.get("mode_level", "초보"), job=None, ready="확인 중", ports={}, summary={}, last_run=None,
+                        group=self.s.get("group"))
 
         self.db = None
         self._open_db(db_path or self.s.get("db") or str(DEFAULT_DB), first=True)
@@ -99,6 +105,7 @@ class App(tk.Tk):
             self.pages[key] = f
         self._page_wizard(self.pages["wizard"])
         self._page_data(self.pages["data"])
+        self._page_groups(self.pages["groups"])
         self._page_server(self.pages["server"])
         self._page_single(self.pages["single"])
         self._page_results(self.pages["results"])
@@ -112,6 +119,7 @@ class App(tk.Tk):
         self.st.on("mode", lambda k, v: (self._apply_mode(), self._single_reload(), self._wiz_refresh(rebuild=True)))
         self.st.on(["summary", "ready", "job", "last_run", "server", "ports"], lambda k, v: self._wiz_refresh())
         self.st.on("server", lambda k, v: self._on_server_changed())
+        self.st.on("group", lambda k, v: self._on_group_changed())
         self._apply_mode()
         self.show_page(self.s.get("page", "wizard"))
         self.refresh_summary()
@@ -187,27 +195,25 @@ class App(tk.Tk):
     def _save_settings(self):
         srv = self.st.get("server") or {}
         self.s.update({"db": self.db.path if self.db else None, "server": srv.get("이름"), "model": self.v_model.get(),
-                       "mode_level": self.st.get("mode")})
+                       "mode_level": self.st.get("mode"), "group": self.st.get("group")})
         try:
             SETTINGS.write_text(json.dumps(self.s, ensure_ascii=False, indent=1), encoding="utf-8")
         except OSError:
             pass
 
     def _open_db(self, path, first=False):
-        new = not Path(path).exists()
         if self.db:
             self.db.close()
         self.db = DB.TestDB(path)
-        if new and SAMPLE_XLSX.exists() and first and Path(path).resolve() == DEFAULT_DB.resolve():
-            self.db.import_excel(str(SAMPLE_XLSX), log=lambda m: None)
-            self.log("GUI", f"테스트 DB를 새로 만들고 예시 데이터를 넣었습니다: {path}")
         self.st.set("db", self.db.path)
+        if self.st.get("group") and self.st.get("group") not in self.db.group_names():
+            self.st.set("group", None)
 
     def refresh_summary(self):
         try:
             self.db.refresh_derived()
-            self.st.set("summary", self.db.summary())
-            runs = self.db.runs(1)
+            self.st.set("summary", self.db.summary(self.st.get("group")))
+            runs = self.db.runs(1, self.st.get("group"))
             self.st.set("last_run", runs[0] if runs else None)
         except Exception as e:
             self.log("GUI", f"DB 읽기 오류: {e}")
@@ -232,6 +238,14 @@ class App(tk.Tk):
                                   command=lambda: self.st.set("mode", "초보" if self.st.get("mode") == "고급" else "고급"))
         self.btn_mode.pack(side=tk.RIGHT)
         tip(self.btn_mode, "쉬운 모드: 꼭 필요한 버튼만 보입니다.\n고급 모드: 장애 주입, 동시 발사, 부하 스크립트, 실행 옵션 등이 더 보입니다.")
+        self.grp_combo_var = tk.StringVar()
+        gcb = ttk.Combobox(f, textvariable=self.grp_combo_var, state="readonly", width=22, font=(self.fam, 11))
+        gcb.pack(side=tk.RIGHT, padx=(4, 16))
+        gcb.bind("<<ComboboxSelected>>", lambda e: self.st.set("group", None if self.grp_combo_var.get() == ALL_GROUPS
+                                                                 else self.grp_combo_var.get()))
+        self.grp_combo = gcb
+        tip(gcb, "지금 작업할 테스트 그룹. 표·테스트 실행·현황이 이 그룹 기준으로 바뀝니다. '(모든 그룹)'은 전부")
+        tk.Label(f, text="테스트 그룹", fg="white", bg=COLORS["primary_d"], font=(self.fam, 11)).pack(side=tk.RIGHT)
         self.srv_combo_var = tk.StringVar()
         cb = ttk.Combobox(f, textvariable=self.srv_combo_var, state="readonly", width=24, font=(self.fam, 11))
         cb.pack(side=tk.RIGHT, padx=(4, 16))
@@ -239,6 +253,23 @@ class App(tk.Tk):
         self.srv_combo = cb
         tk.Label(f, text="테스트 대상 서버", fg="white", bg=COLORS["primary_d"], font=(self.fam, 11)).pack(side=tk.RIGHT)
         self._fill_server_combo()
+        self._fill_group_combo()
+
+    def _fill_group_combo(self):
+        self.grp_combo.configure(values=[ALL_GROUPS] + self.db.group_names())
+        self.grp_combo_var.set(self.st.get("group") or ALL_GROUPS)
+
+    def _on_group_changed(self):
+        self._fill_group_combo()
+        self.refresh_summary()
+        self._save_settings()
+        if hasattr(self, "grid_data") and self.pages["data"].winfo_ismapped():
+            self.data_load()
+        if hasattr(self, "grid_grp"):
+            self.groups_load()
+        self.results_refresh()
+        self._sb_server()
+        self.log("GUI", f"테스트 그룹: {self.st.get('group') or ALL_GROUPS}")
 
     def _fill_server_combo(self):
         self.srv_combo.configure(values=[s["이름"] for s in self.db.servers()])
@@ -276,6 +307,8 @@ class App(tk.Tk):
             self.results_refresh()
         elif key == "server":
             self.srv_list_load()
+        elif key == "groups":
+            self.groups_load()
 
     def _build_statusbar(self):
         bar = ttk.Frame(self, style="Bar.TFrame", padding=(10, 5))
@@ -308,7 +341,7 @@ class App(tk.Tk):
         srv = (self.st.get("server") or {}).get("이름", "(없음)")
         ready = self.st.get("ready")
         color = {"준비 완료": COLORS["good"], "꺼짐": COLORS["muted"]}.get(ready, COLORS["warn"])
-        self.sb_server.configure(text=f"● {srv}: {ready}", fg=color)
+        self.sb_server.configure(text=f"● {srv}: {ready}   ·   그룹: {self.st.get('group') or '전체'}", fg=color)
 
     def _sb_job(self):
         if self.job:
@@ -416,6 +449,12 @@ class App(tk.Tk):
             args += ["--db", self.db.path]
         if srv.get("이름"):
             args += ["--server", srv["이름"]]
+        if self.st.get("group") and cmd != "burst":
+            args += ["--group", self.st.get("group")]
+        elif cmd != "burst" and len(self.db.group_names()) > 1 and not messagebox.askyesno(
+                "그룹 확인", "테스트 그룹이 '(모든 그룹)'입니다. 모든 그룹의 데이터를 한꺼번에 실행할까요?\n"
+                            "(한 그룹만 하려면 '아니요'를 누르고 화면 위쪽 '테스트 그룹'에서 고르세요)"):
+            return False
         args += list(extra)
         self.db.con.commit()
         self.log("GUI", "실행: " + " ".join(f'"{a}"' if " " in a else a for a in args[1:]))
@@ -480,12 +519,12 @@ class App(tk.Tk):
         self.wiz_head.pack(anchor="w")
         self.wiz_what = ttk.Label(right, text="", style="Desc.TLabel", wraplength=780, justify=tk.LEFT)
         self.wiz_what.pack(anchor="w", pady=(6, 10))
-        self.wiz_body = ttk.Frame(right)
-        self.wiz_body.pack(fill=tk.BOTH, expand=True)
-        self.wiz_live = tk.Label(right, text="", fg=COLORS["primary_d"], font=(self.fam, 11), anchor="w", justify=tk.LEFT, wraplength=780)
-        self.wiz_live.pack(fill=tk.X, pady=4)
         nav = ttk.Frame(right)
         nav.pack(fill=tk.X, side=tk.BOTTOM, pady=(8, 0))
+        self.wiz_live = tk.Label(right, text="", fg=COLORS["primary_d"], font=(self.fam, 11), anchor="w", justify=tk.LEFT, wraplength=780)
+        self.wiz_live.pack(fill=tk.X, pady=4, side=tk.BOTTOM)
+        self.wiz_body = ttk.Frame(right)
+        self.wiz_body.pack(fill=tk.BOTH, expand=True)
         self.wiz_prev = ttk.Button(nav, text="◀ 이전 단계", command=lambda: self.wiz_go(self.wiz_i - 1))
         self.wiz_prev.pack(side=tk.LEFT)
         self.wiz_next = ttk.Button(nav, text="다음 단계 ▶", style="Primary.TButton", command=lambda: self.wiz_go(self.wiz_i + 1))
@@ -495,7 +534,7 @@ class App(tk.Tk):
 
     def wiz_done(self):
         s, ready = self.st.get("summary") or {}, self.st.get("ready")
-        runs = {r["작업"] for r in self.db.runs(200)}
+        runs = {r["작업"] for r in self.db.runs(200, self.st.get("group"))}
         return [ready == "준비 완료", s.get("케이스", 0) > 0, bool(runs & {"generate", "all"}),
                 s.get("성공", 0) + s.get("실패", 0) > 0, s.get("성능 적합", 0) + s.get("성능 부적합", 0) > 0,
                 s.get("장애복구 적합", 0) + s.get("장애복구 부적합", 0) > 0,
@@ -588,16 +627,22 @@ class App(tk.Tk):
         row = ttk.Frame(p)
         row.pack(fill=tk.X, pady=8)
         ttk.Button(row, text="표 열어 보기", style="Big.Primary.TButton", command=lambda: self.open_table(DB.SHEET_CASES)).pack(side=tk.LEFT)
-        ttk.Button(row, text="엑셀에서 가져오기", command=self.excel_import).pack(side=tk.LEFT, padx=10)
-        ttk.Button(row, text="예시 데이터 넣기", command=self.load_sample).pack(side=tk.LEFT)
+        ttk.Button(row, text="데이터 탑재·그룹 관리", command=lambda: self.show_page("groups")).pack(side=tk.LEFT, padx=10)
+        ttk.Button(row, text="엑셀에서 가져오기", command=self.excel_import).pack(side=tk.LEFT)
 
         def update():
             s = self.st.get("summary") or {}
-            st.configure(text=f"인터페이스 {s.get('인터페이스', 0)}개, 테스트 케이스 {s.get('케이스', 0)}건, "
+            g = self.st.get("group") or "모든 그룹"
+            if not s.get("케이스"):
+                st.configure(text=f"[{g}] 테스트 데이터가 없습니다. '데이터 탑재·그룹 관리'에서 샘플 서버 연습 데이터나 카드사 데이터를 탑재하세요.",
+                             fg=COLORS["warn"])
+                return
+            st.configure(text=f"[{g}] 인터페이스 {s.get('인터페이스', 0)}개, 테스트 케이스 {s.get('케이스', 0)}건, "
                               f"성능 시나리오 {s.get('성능', 0)}개, 장애·복구 시나리오 {s.get('장애복구', 0)}개가 있습니다.",
-                         fg=COLORS["good"] if s.get("케이스") else COLORS["warn"])
+                         fg=COLORS["good"])
         self.wiz_dyn["update"] = update
-        self._wz_info(p, ["테스트 케이스 한 줄 = 확인할 상황 하나입니다. '요청 데이터'(보낼 값)와 '기대 응답코드'(받아야 할 결과)가 있어야 자동으로 돕니다.",
+        self._wz_info(p, ["테스트 그룹 = 데이터 묶음입니다. 화면 위쪽 '테스트 그룹'에서 고른 그룹으로 테스트가 실행됩니다. 처음이면 '샘플 서버 연습' 그룹을 탑재해 쓰세요.",
+                          "테스트 케이스 한 줄 = 확인할 상황 하나입니다. '요청 데이터'(보낼 값)와 '기대 응답코드'(받아야 할 결과)가 있어야 자동으로 돕니다.",
                           "엑셀로 관리하던 내용이 있으면 '엑셀에서 가져오기'로 한 번에 넣을 수 있습니다.",
                           "표에서 줄을 두 번 누르면 고칠 수 있고, 각 칸 아래에 무엇을 적는지 설명이 나옵니다."])
 
@@ -720,7 +765,7 @@ class App(tk.Tk):
 
     # ================================================================== 📋 테스트 데이터
     def _page_data(self, p):
-        self.page_title(p, "테스트 데이터", "엑셀 탭과 같은 표 5개를 보고 고칩니다. 줄을 두 번 누르면 고치고, 아래 버튼으로 추가·복사·삭제합니다. "
+        self.page_title(p, "테스트 데이터", "엑셀 탭과 같은 표 5개를 보고 고칩니다. 줄을 두 번 누르면 고치고, 표 위 버튼으로 추가·복사·삭제합니다. "
                                          "바꾼 내용은 바로 테스트 DB에 저장됩니다.", "tab_data")
         seg = ttk.Frame(p)
         seg.pack(fill=tk.X)
@@ -745,19 +790,21 @@ class App(tk.Tk):
         for txt, fn, style in (("엑셀로 내보내기", self.excel_export, "TButton"), ("엑셀에서 가져오기", self.excel_import, "TButton")):
             ttk.Button(tools, text=txt, command=fn, style=style).pack(side=tk.RIGHT, padx=(6, 0))
         self.advanced(ttk.Button(tools, text="다른 DB 파일 열기", command=self.db_open_other), side=tk.RIGHT, padx=(6, 0))
-        self.grid_data = Grid(p, self.fam, height=16)
-        self.grid_data.pack(fill=tk.BOTH, expand=True)
-        self.grid_data.tree.bind("<Double-1>", lambda e: self.data_edit())
-        self.grid_data.tree.bind("<Delete>", lambda e: self.data_delete())
-        btn = ttk.Frame(p)
-        btn.pack(fill=tk.X, pady=(8, 0))
+        btn = ttk.Frame(p)                       # 버튼은 표 위에 둔다 (작은 화면에서도 보이도록)
+        btn.pack(fill=tk.X, pady=(0, 6))
         ttk.Button(btn, text="＋ 추가", style="Primary.TButton", command=self.data_add).pack(side=tk.LEFT)
         ttk.Button(btn, text="✎ 고치기", command=self.data_edit).pack(side=tk.LEFT, padx=6)
         ttk.Button(btn, text="⧉ 복사해서 추가", command=self.data_copy).pack(side=tk.LEFT)
         ttk.Button(btn, text="🗑 삭제", style="Danger.TButton", command=self.data_delete).pack(side=tk.LEFT, padx=6)
-        ttk.Label(btn, text="초록 = 성공·적합·종료, 빨강 = 실패·부적합, 주황 = 아직 안 함·처리 중", style="Hint.TLabel").pack(side=tk.RIGHT)
+        tip(ttk.Button(btn, text="⇄ 다른 그룹으로", command=self.data_move), "선택한 줄을 다른 테스트 그룹으로 옮깁니다").pack(side=tk.LEFT)
         self.sel_send = ttk.Button(btn, text="이 케이스 1건 보내 보기", command=self.data_try_case)
         self.sel_send.pack(side=tk.LEFT, padx=12)
+        self.legend = ttk.Label(p, text="줄 색: 초록 = 성공·적합·종료, 빨강 = 실패·부적합, 주황 = 아직 안 함·처리 중", style="Hint.TLabel")
+        self.legend.pack(side=tk.BOTTOM, anchor="e")
+        self.grid_data = Grid(p, self.fam, height=8)
+        self.grid_data.pack(fill=tk.BOTH, expand=True)
+        self.grid_data.tree.bind("<Double-1>", lambda e: self.data_edit())
+        self.grid_data.tree.bind("<Delete>", lambda e: self.data_delete())
 
     def open_table(self, sheet, filt=""):
         self.v_sheet.set(sheet)
@@ -767,15 +814,17 @@ class App(tk.Tk):
     def data_load(self, keep_scroll=False):
         sheet = self.v_sheet.get()
         self.data_help.configure(text=SHEET_HELP.get(sheet, ""))
-        cols, rows = self.db.rows(sheet)
+        grp = self.st.get("group")
+        cols, rows = self.db.rows(sheet, group=grp)
+        cols = [c for c in cols if c != DB.GROUP_COL] + ([DB.GROUP_COL] if grp is None else [])
         f = self.v_filter.get().strip().lower()
         if f:
             rows = [r for r in rows if any(f in str(v).lower() for k, v in r.items() if k != "_row" and v is not None)]
         widths = {"TC ID": 130, "인터페이스 ID": 110, "테스트 내용": 260, "요청 데이터": 240, "실제 결과": 240, "결함 내용": 300,
                   "관찰 내용·병목": 300, "관찰 내용": 300, "인터페이스명": 160}
         self.grid_data.load(cols, rows, widths, row_tag)
-        total = self.db.count(sheet)
-        self.lbl_count.configure(text=f"{len(rows)}줄 표시 / 전체 {total}줄")
+        total = self.db.count(sheet, group=grp)
+        self.lbl_count.configure(text=f"[{grp or '모든 그룹'}] {len(rows)}줄 표시 / 전체 {total}줄")
         if sheet == DB.SHEET_CASES:
             self.sel_send.pack(side=tk.LEFT, padx=12)
         else:
@@ -785,10 +834,12 @@ class App(tk.Tk):
     def _settings_box(self, sheet):
         for w in self.set_box.winfo_children():
             w.destroy()
-        items = self.db.settings(sheet)
+        grp = self.st.get("group")
+        items = self.db.settings(sheet, grp)
         if not items:
             self.set_box.pack_forget()
             return
+        self.set_box.configure(text=f"기준값 – {grp} 그룹 (판정에 쓰임)" if grp else "기준값 – 기본값 (그룹별 값이 없을 때 쓰임)")
         self.set_box.pack(fill=tk.X, pady=(0, 6), before=self.tools)
         for i, (k, v) in enumerate(items):
             ttk.Label(self.set_box, text=k).grid(row=i // 3, column=(i % 3) * 2, sticky="e", padx=(10, 4), pady=2)
@@ -799,12 +850,13 @@ class App(tk.Tk):
             ent.bind("<Return>", lambda e, k=k, var=var: self._save_setting(sheet, k, var.get()))
 
     def _save_setting(self, sheet, k, v):
-        old = dict(self.db.settings(sheet)).get(k)
+        grp = self.st.get("group")
+        old = dict(self.db.settings(sheet, grp)).get(k)
         val = DB.num(v, v) if v.strip() else None
         if isinstance(val, float) and val.is_integer():
             val = int(val)
         if str(old) != str(val):
-            self.db.set_setting(sheet, k, val)
+            self.db.set_setting(sheet, k, val, group=grp)
             self.refresh_summary()
             self.data_load(keep_scroll=True)
             self.log("GUI", f"기준값 저장: {FRIENDLY[sheet]} {k} = {val}")
@@ -816,8 +868,8 @@ class App(tk.Tk):
         key = DB.SHEETS[sheet][0]
         if not vals.get(key):
             return f"'{key}'는 꼭 채워야 합니다"
-        if self.db.key_exists(sheet, vals[key], rowid):
-            return f"'{vals[key]}'는 이미 있는 {key}입니다"
+        if self.db.key_exists(sheet, vals[key], rowid, vals.get(DB.GROUP_COL) or self.st.get("group") or DB.DEFAULT_GROUP):
+            return f"'{vals[key]}'는 이 그룹에 이미 있는 {key}입니다"
         if vals.get("요청 데이터"):
             try:
                 json.loads(vals["요청 데이터"])
@@ -826,9 +878,12 @@ class App(tk.Tk):
         return None
 
     def _dialog(self, sheet, rowid, values, title):
-        cols = self.db.columns(sheet)
+        cols = [DB.GROUP_COL] + [c for c in self.db.columns(sheet) if c != DB.GROUP_COL]
+        values = dict(values)
+        values.setdefault(DB.GROUP_COL, self.st.get("group") or DB.DEFAULT_GROUP)
 
         def save(vals):
+            vals[DB.GROUP_COL] = vals.get(DB.GROUP_COL) or self.st.get("group") or DB.DEFAULT_GROUP
             err = self._check_row(sheet, vals, rowid)
             if err:
                 return err
@@ -836,6 +891,7 @@ class App(tk.Tk):
                 vals.pop(c, None)
             self.db.save_row(sheet, rowid, vals)
             self.refresh_summary()
+            self._fill_group_combo()
             self.data_load()
             return None
         RowDialog(self, title, cols, values, save, readonly=self._readonly_cols(sheet), fam=self.fam)
@@ -852,7 +908,7 @@ class App(tk.Tk):
 
     def _next_id(self, sheet):
         key = DB.SHEETS[sheet][0]
-        ids = [str(r[key]) for r in self.db.rows(sheet)[1] if r.get(key)]
+        ids = [str(r[key]) for r in self.db.rows(sheet, group=self.st.get("group"))[1] if r.get(key)]
         if not ids:
             return {"인터페이스목록": "IF-FEP-001", "테스트케이스": "TC-001", "결함관리대장": f"DEF-{dt.date.today():%Y%m%d}-001",
                     "성능테스트": "PT-01", "장애복구테스트": "DR-01"}[sheet]
@@ -917,28 +973,35 @@ class App(tk.Tk):
         p = filedialog.askopenfilename(title="가져올 엑셀 파일", filetypes=[("엑셀", "*.xlsx")], initialdir=str(ROOT / "samples"))
         if not p:
             return
-        merge = messagebox.askyesnocancel("가져오기 방식", "기존 데이터를 지우고 엑셀 내용으로 바꿀까요?\n\n"
-                                                    "예 = 바꾸기 (지금 DB 내용은 백업 후 지움)\n아니요 = 합치기 (같은 ID만 엑셀 값으로 고침)")
+        from tkinter import simpledialog
+        group = simpledialog.askstring("가져올 그룹", "엑셀 내용을 넣을 테스트 그룹 이름 (없으면 새로 만듦):", parent=self,
+                                       initialvalue=self.st.get("group") or Path(p).stem)
+        if not group:
+            return
+        merge = messagebox.askyesnocancel("가져오기 방식", f"'{group}' 그룹의 기존 데이터를 지우고 엑셀 내용으로 바꿀까요?\n\n"
+                                                    "예 = 바꾸기 (그 그룹 내용은 백업 후 지움)\n아니요 = 합치기 (같은 ID만 엑셀 값으로 고침)")
         if merge is None:
             return
         b = self.db.backup()
         try:
-            n = self.db.import_excel(p, replace=merge, log=lambda m: self.log("가져오기", m))
+            n = self.db.import_excel(p, replace=merge, log=lambda m: self.log("가져오기", m), group=group.strip())
         except Exception as e:
             messagebox.showerror("가져오기 실패", f"{type(e).__name__}: {e}")
             return
         self.log("GUI", f"엑셀 가져오기 완료 (백업 {b}): {n}")
+        self.st.set("group", group.strip())
         self.refresh_summary()
         self.data_load()
         messagebox.showinfo("가져오기 완료", "\n".join(f"{FRIENDLY[k]}: {v}줄" for k, v in n.items()))
 
     def excel_export(self):
         p = filedialog.asksaveasfilename(title="엑셀로 내보내기", defaultextension=".xlsx", filetypes=[("엑셀", "*.xlsx")],
-                                         initialfile=f"테스트결과_{dt.date.today():%Y%m%d}.xlsx", initialdir=str(ROOT))
+                                         initialfile=f"테스트결과_{self.st.get('group') or '전체'}_{dt.date.today():%Y%m%d}.xlsx",
+                                         initialdir=str(ROOT))
         if not p:
             return
         try:
-            self.db.export_excel(p)
+            self.db.export_excel(p, self.st.get("group"))
         except Exception as e:
             messagebox.showerror("내보내기 실패", f"{type(e).__name__}: {e}\n(같은 파일이 Excel에 열려 있으면 닫고 다시 하세요)")
             return
@@ -946,23 +1009,194 @@ class App(tk.Tk):
         if messagebox.askyesno("내보내기 완료", f"저장했습니다:\n{p}\n\n지금 열어 볼까요?"):
             self.open_path(p)
 
-    def load_sample(self):
-        if self.db.count(DB.SHEET_CASES) and not messagebox.askyesno("예시 데이터", "지금 데이터를 백업하고 예시 데이터로 바꿀까요?"):
+    def data_move(self):
+        sel = self.grid_data.selected()
+        if not sel:
+            messagebox.showinfo("그룹 옮기기", "옮길 줄을 먼저 누르세요 (Ctrl·Shift로 여러 줄 선택).")
             return
-        self.db.backup()
-        self.db.import_excel(str(SAMPLE_XLSX), log=lambda m: self.log("가져오기", m))
+        from tkinter import simpledialog
+        names = self.db.group_names()
+        g = simpledialog.askstring("다른 그룹으로", f"옮길 그룹 이름 (없으면 새로 만듦)\n있는 그룹: {', '.join(names)}", parent=self)
+        if not g:
+            return
+        self.db.move_rows(self.v_sheet.get(), sel, g.strip())
+        self.log("GUI", f"{len(sel)}줄을 '{g.strip()}' 그룹으로 옮김")
+        self._fill_group_combo()
         self.refresh_summary()
+        self.data_load()
 
     def db_open_other(self):
         p = filedialog.askopenfilename(title="테스트 DB 열기 (없는 이름을 쓰면 새로 만듦)", filetypes=[("테스트 DB", "*.db")], initialdir=str(ROOT))
         if p:
             self._open_db(p)
+            self._fill_group_combo()
             self.st.set("server", (self.db.servers() or [None])[0])
             self._fill_server_combo()
             self.refresh_summary()
             self.data_load()
 
     # ================================================================== 🖥 서버
+    # ------------------------------------------------------------------ 테스트 그룹 페이지
+    def _page_groups(self, p):
+        self.page_title(p, "테스트 그룹", "데이터를 묶음(그룹)으로 나눠 관리합니다. 고른 그룹의 데이터로만 표를 보고 테스트를 실행합니다.", "tab_groups")
+        b = ttk.Frame(p)
+        b.pack(fill=tk.X, pady=(0, 6))
+        ttk.Button(b, text="✔ 이 그룹으로 작업", style="Primary.TButton", command=self.grp_use).pack(side=tk.LEFT)
+        ttk.Button(b, text="＋ 새 그룹", command=self.grp_new).pack(side=tk.LEFT, padx=6)
+        ttk.Button(b, text="✎ 이름·설명 바꾸기", command=self.grp_rename).pack(side=tk.LEFT)
+        ttk.Button(b, text="🗑 그룹 삭제", style="Danger.TButton", command=self.grp_delete).pack(side=tk.LEFT, padx=6)
+        ttk.Button(b, text="엑셀로 내보내기", command=lambda: (self.grp_use(quiet=True), self.excel_export())).pack(side=tk.RIGHT)
+        ttk.Button(b, text="엑셀에서 가져오기", command=self.excel_import).pack(side=tk.RIGHT, padx=6)
+
+        bottom = ttk.Frame(p)
+        bottom.pack(fill=tk.X, side=tk.BOTTOM, pady=(8, 0))
+        load = ttk.LabelFrame(bottom, text="데이터 탑재 – 준비된 테스트 데이터를 그룹으로 넣습니다", style="Card.TLabelframe")
+        load.pack(fill=tk.X)
+        for key, info in DS.DATASETS.items():
+            r = ttk.Frame(load)
+            r.pack(fill=tk.X, pady=3)
+            ttk.Button(r, text="⬇ 탑재", style="Good.TButton", width=8,
+                       command=lambda k=key: self.grp_load_dataset(k)).pack(side=tk.LEFT, anchor="n")
+            t = ttk.Frame(r)
+            t.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=8)
+            ttk.Label(t, text=f"{info['제목']}  →  그룹 '{info['그룹']}'", font=(self.fam, 11, "bold")).pack(anchor="w")
+            ttk.Label(t, text=info["설명"], style="Hint.TLabel", wraplength=900, justify=tk.LEFT).pack(anchor="w")
+        danger = ttk.LabelFrame(bottom, text="데이터 전체 삭제 – 지우기 전에 DB를 자동 백업합니다", style="Card.TLabelframe")
+        danger.pack(fill=tk.X, pady=(6, 0))
+        ttk.Button(danger, text="지금 그룹 데이터 모두 삭제", style="Danger.TButton",
+                   command=lambda: self.grp_clear(all_=False)).pack(side=tk.LEFT)
+        ttk.Button(danger, text="모든 그룹 데이터 전체 삭제", style="Danger.TButton",
+                   command=lambda: self.grp_clear(all_=True)).pack(side=tk.LEFT, padx=8)
+        ttk.Label(danger, text="서버 목록과 기본 기준값은 남습니다. 백업 파일로 되돌릴 수 있습니다.", style="Hint.TLabel").pack(side=tk.LEFT)
+
+        self.grid_grp = Grid(p, self.fam, height=6)
+        self.grid_grp.pack(fill=tk.BOTH, expand=True)
+        self.grid_grp.tree.bind("<Double-1>", lambda e: self.grp_use())
+
+    def groups_load(self):
+        rows = self.db.groups()
+        cur = self.st.get("group")
+        for i, r in enumerate(rows, 1):
+            r["_row"] = i
+            r["선택"] = "◀ 작업 중" if r["이름"] == cur else ""
+        self._grp_rows = {r["_row"]: r for r in rows}
+        self.grid_grp.load(["선택", "이름", "인터페이스", "케이스", "성공", "실패", "성능", "장애복구", "열린 결함", "만든날", "설명"], rows,
+                           {"선택": 80, "이름": 200, "만든날": 95, "설명": 420, "열린 결함": 80},
+                           lambda r: "ok" if r["선택"] else "")
+
+    def _grp_sel(self):
+        sel = self.grid_grp.selected()
+        if not sel:
+            messagebox.showinfo("테스트 그룹", "표에서 그룹을 먼저 누르세요.")
+            return None
+        return self._grp_rows[sel[0]]["이름"]
+
+    def grp_use(self, quiet=False):
+        sel = self.grid_grp.selected()
+        if not sel:
+            if not quiet:
+                messagebox.showinfo("테스트 그룹", "표에서 그룹을 먼저 누르세요.")
+            return
+        self.st.set("group", self._grp_rows[sel[0]]["이름"])
+
+    def grp_new(self):
+        from tkinter import simpledialog
+        name = simpledialog.askstring("새 그룹", "그룹 이름 (예: 2차 통합테스트, 카드 승인 회귀)", parent=self)
+        if not name or not name.strip():
+            return
+        name = name.strip()
+        if name in self.db.group_names():
+            messagebox.showwarning("새 그룹", f"'{name}' 그룹이 이미 있습니다.")
+            return
+        desc = simpledialog.askstring("새 그룹", "설명 (비워도 됨)", parent=self) or None
+        self.db.create_group(name, desc)
+        self.st.set("group", name)
+        self.groups_load()
+
+    def grp_rename(self):
+        g = self._grp_sel()
+        if not g:
+            return
+        from tkinter import simpledialog
+        new = simpledialog.askstring("이름 바꾸기", "새 이름", initialvalue=g, parent=self)
+        if not new or not new.strip():
+            return
+        old_desc = next((r["설명"] for r in self._grp_rows.values() if r["이름"] == g), "") or ""
+        desc = simpledialog.askstring("설명 바꾸기", "설명", initialvalue=old_desc, parent=self)
+        try:
+            self.db.rename_group(g, new.strip(), desc)
+        except ValueError as e:
+            messagebox.showwarning("이름 바꾸기", str(e))
+            return
+        if self.st.get("group") == g:
+            self.st.set("group", new.strip())
+        else:
+            self._fill_group_combo()
+            self.groups_load()
+
+    def grp_delete(self):
+        g = self._grp_sel()
+        if not g:
+            return
+        if not messagebox.askyesno("그룹 삭제", f"'{g}' 그룹과 그 안의 데이터(케이스·결함·시나리오·기준값)를 모두 지울까요?\n"
+                                             "지우기 전에 DB를 백업합니다.", icon="warning"):
+            return
+        b = self.db.backup()
+        self.db.delete_group(g)
+        self.log("GUI", f"그룹 '{g}' 삭제 (백업 {b})")
+        if self.st.get("group") == g:
+            self.st.set("group", None)
+        else:
+            self._after_data_change()
+
+    def grp_load_dataset(self, key):
+        info = DS.DATASETS[key]
+        g = info["그룹"]
+        exists = g in self.db.group_names() and any(self.db.summary(g).values())
+        msg = f"'{info['제목']}'을(를) '{g}' 그룹으로 탑재할까요?"
+        if exists:
+            msg += f"\n\n'{g}' 그룹이 이미 있습니다. 그 그룹 내용은 백업 후 새 데이터로 바뀝니다 (다른 그룹은 그대로)."
+        if not messagebox.askyesno("데이터 탑재", msg):
+            return
+        b = self.db.backup()
+        try:
+            DS.load_dataset(self.db, key, log=lambda m: self.log("탑재", m))
+        except Exception as e:
+            messagebox.showerror("데이터 탑재", f"탑재하지 못했습니다: {e}")
+            return
+        self.log("GUI", f"데이터 탑재 완료 → 그룹 '{g}' (백업 {b})")
+        self.st.set("group", g)
+        s = self.db.summary(g)
+        messagebox.showinfo("데이터 탑재", f"'{g}' 그룹에 넣었습니다.\n인터페이스 {s['인터페이스']}개, 케이스 {s['케이스']}건, "
+                                       f"성능 {s['성능']}개, 장애·복구 {s['장애복구']}개\n\n이제 이 그룹으로 작업합니다.")
+
+    def grp_clear(self, all_):
+        g = self.st.get("group")
+        if not all_ and not g:
+            messagebox.showinfo("삭제", "위쪽 '테스트 그룹'에서 지울 그룹을 먼저 고르세요.\n모두 지우려면 '모든 그룹 데이터 전체 삭제'를 누르세요.")
+            return
+        what = "모든 그룹의 테스트 데이터(표 5개·그룹·실행 이력)" if all_ else f"'{g}' 그룹의 데이터 전부"
+        from tkinter import simpledialog
+        typed = simpledialog.askstring("데이터 삭제 확인", f"{what}를 지웁니다.\n지우기 전에 DB를 자동 백업합니다.\n\n"
+                                                      "정말 지우려면 아래에 삭제 라고 입력하세요.", parent=self)
+        if (typed or "").strip() != "삭제":
+            if typed is not None:
+                messagebox.showinfo("삭제", "'삭제'가 입력되지 않아 취소했습니다.")
+            return
+        b = self.db.backup()
+        n = self.db.clear_data(None if all_ else g)
+        self.log("GUI", f"데이터 삭제: {what}, {n}줄 (백업 {b})")
+        messagebox.showinfo("삭제 완료", f"{n}줄을 지웠습니다.\n되돌리려면 백업 파일을 'DB 열기'로 여세요:\n{b}")
+        if all_ or self.st.get("group") not in self.db.group_names():
+            self.st.set("group", None)
+        self._after_data_change()
+
+    def _after_data_change(self):
+        self._fill_group_combo()
+        self.refresh_summary()
+        self.groups_load()
+        self.results_refresh()
+
     def _page_server(self, p):
         self.page_title(p, "서버", "테스트할 상대 서버를 등록·선택하고 켜고 끕니다. 위쪽 '테스트 대상 서버'에서 고른 서버로 모든 테스트가 갑니다.", "tab_server")
         nb = ttk.Notebook(p)
@@ -1311,7 +1545,10 @@ class App(tk.Tk):
         self.cb_if.configure(values=list(dict.fromkeys(ids or ["IF-FEP-001", "IF-EAI-001"])))
 
     def _case_sample(self, if_id):
-        for r in self.db.rows(DB.SHEET_CASES)[1]:
+        grp = self.st.get("group")
+        rows = self.db.rows(DB.SHEET_CASES)[1]
+        rows.sort(key=lambda r: r.get(DB.GROUP_COL) != grp)
+        for r in rows:
             if str(r.get("인터페이스 ID")) != if_id or r.get("시나리오 유형") not in (None, "정상"):
                 continue
             try:
@@ -1566,11 +1803,12 @@ class App(tk.Tk):
     def results_refresh(self):
         if not hasattr(self, "grid_runs"):
             return
-        rows = self.db.runs(200)
+        rows = self.db.runs(200, self.st.get("group"))
         for r in rows:
             r["작업"] = JOB_NAMES.get(r["작업"], r["작업"])
             r["시작"] = (r["시작"] or "")[5:16]
-        self.grid_runs.load(["시작", "작업", "결과", "대상 서버"], rows, {"시작": 110, "작업": 140, "결과": 90, "대상 서버": 150},
+        self.grid_runs.load(["시작", "작업", "결과", "그룹", "대상 서버"], rows,
+                            {"시작": 110, "작업": 130, "결과": 85, "그룹": 140, "대상 서버": 140},
                             lambda r: "bad" if r["결과"] == "실패 있음" else ("ok" if r["결과"] == "완료" else "warn"))
 
     def _show_run(self):
