@@ -1665,7 +1665,7 @@ class App(tk.Tk):
         else:
             lb.configure(text=f"{base} (지금 {blen})" if v else base, fg=COLORS["muted"])
 
-    def _collect(self):
+    def _collect(self, for_send=False):
         data = {k: v.get().strip() for k, v in self.form_vars.items()}
         if self.cur["proto"] == "http":
             data = {k: v for k, v in data.items() if v != ""}
@@ -1678,9 +1678,19 @@ class App(tk.Tk):
             except ValueError as e:
                 messagebox.showerror("추가 항목", f"JSON 형식 오류: {e}")
                 return None
-        bad = [f.get("label", f["name"]) for f, var, lb in self.form_meta if str(lb.cget("fg")) == COLORS["bad"]]
-        if bad and not messagebox.askyesno("입력 확인", f"형식이 맞지 않는 항목이 있습니다: {', '.join(bad)}\n그래도 보낼까요?"):
-            return None
+        bad = [f"{f.get('label', f['name'])} ({lb.cget('text').lstrip('⚠ ')})" for f, var, lb in self.form_meta
+               if str(lb.cget("fg")) == COLORS["bad"]]
+        self.single_malformed = False
+        if bad:
+            if not for_send:
+                return data
+            if not messagebox.askyesno(
+                    "형식이 맞지 않는 항목", "다음 항목이 전문 형식에 맞지 않아 정상 전문을 만들 수 없습니다.\n\n  · " + "\n  · ".join(bad) +
+                    "\n\n아니요 = 보내지 않고 돌아가서 고치기 (보통 이것)\n"
+                    "예 = 형식 오류 테스트: 잘못된 전문을 일부러 그대로 보내 서버가 어떻게 처리하는지 확인 (정상이면 형식 오류 응답코드)",
+                    icon="warning", default="no"):
+                return None
+            self.single_malformed = True
         return data
 
     def preview_single(self):
@@ -1734,9 +1744,10 @@ class App(tk.Tk):
                 return
         from metatest.transport import make_client
         from metatest.txn import fill_fields
-        data = self._collect()
+        data = self._collect(for_send=True)
         if data is None:
             return
+        malformed = self.single_malformed and self.cur["proto"] != "http"
         cfg, conf, if_id, layout = self.cur["cfg"], dict(self.cur["conf"]), self.cur["if_id"], self.cur["layout"]
         pf = cfg.get("protocol_fields", {})
         code_f = pf.get("code_field", "resp_code")
@@ -1747,9 +1758,14 @@ class App(tk.Tk):
                 fields = fill_fields(cfg, if_id, data)
                 client = make_client(conf, cfg["layouts"])
 
+                raw = None
+                if malformed:
+                    from metatest import layout as L
+                    raw = L.build_loose(client.req_layout, fields, client.enc)
+
                 async def go():
                     try:
-                        return await client.send(fields)
+                        return await client.send(fields, raw_body=raw)
                     finally:
                         await client.close()
                 res = asyncio.run(go())
@@ -1761,17 +1777,25 @@ class App(tk.Tk):
             self.last_txn = tid
             code = res.code(code_f)
             labels = {f["name"]: f.get("label", f["name"]) for f in layout}
-            lines = [(f"=== {time.strftime('%H:%M:%S')} {if_id}  거래번호 {tid}\n", "h"),
+            lines = [(f"=== {time.strftime('%H:%M:%S')} {if_id}  거래번호 {tid}" + ("  [형식 오류 테스트: 잘못된 전문을 일부러 보냄]" if malformed else "")
+                      + "\n", "h"),
                      (f"보냄: {json.dumps(fields, ensure_ascii=False)}\n", None),
                      (f"결과: {res.status}  {res.elapsed_ms:.0f}ms  {res.detail}\n", None)]
             lines += [(f"  {labels.get(k, k)} = {v}\n", None) for k, v in res.fields.items()]
             lines.append(("\n", None))
-            if code in pf.get("success_codes", ["00"]):
+            if res.status == "BUILD_ERROR":
+                verdict, color = f"✖ 보내지 않음: 입력값이 전문 형식에 맞지 않음 ({res.detail})", COLORS["bad"]
+                lines.insert(1, ("입력값으로 전문을 만들 수 없어 서버에 보내지 않았습니다. 빨간 표시가 있는 칸을 고치세요.\n", None))
+            elif code in pf.get("success_codes", ["00"]):
                 verdict, color = f"✔ 정상 응답 (응답코드 {code})", COLORS["good"]
             elif res.status == "OK":
                 verdict, color = f"■ 거절·오류 응답 (응답코드 {code} {res.fields.get('resp_msg', '')})".strip(), COLORS["warn"]
+            elif res.status == "TIMEOUT":
+                verdict, color = f"✖ 응답 없음 ({res.detail})", COLORS["bad"]
             else:
-                verdict, color = f"✖ 응답 없음·연결 오류 ({code})", COLORS["bad"]
+                verdict, color = f"✖ 연결 오류 – 서버에 연결하지 못했거나 연결이 끊김 ({res.detail})", COLORS["bad"]
+            if malformed and res.status != "BUILD_ERROR":
+                verdict += "  · 형식 오류 테스트"
             self.log("1건", f"{if_id} txn={tid} → {res.status} {res.fields.get(code_f, '')} {res.elapsed_ms:.0f}ms")
             self.ui(lambda: (self._single_show(lines), self.single_verdict.configure(text=verdict, fg=color),
                              self.lbl_last.configure(text=f"마지막 거래번호: {tid}"), self.v_txn.set(tid)))

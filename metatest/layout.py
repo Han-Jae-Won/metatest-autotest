@@ -30,6 +30,20 @@ def build(layout, values, encoding="euc-kr", strict=True):
     return bytes(out)
 
 
+def build_loose(layout, values, encoding="euc-kr"):
+    """형식 오류 테스트용: 길이를 넘는 값도 자르지 않고, 숫자 칸의 글자도 그대로 넣는다 (전문 길이가 달라짐)."""
+    out = bytearray()
+    for f in layout:
+        length, typ = int(f["length"]), f.get("type", "AN").upper()
+        v = values.get(f["name"], f.get("default", ""))
+        v = "" if v is None else str(v)
+        b = v.encode(encoding, errors="replace")
+        if len(b) < length:
+            b = b"0" * (length - len(b)) + b if typ == "N" and v.lstrip("-").isdigit() else b + b" " * (length - len(b))
+        out += b
+    return bytes(out)
+
+
 def parse(layout, data, encoding="euc-kr"):
     vals, pos = {}, 0
     for f in layout:
