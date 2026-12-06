@@ -90,6 +90,12 @@ performance:
       after:  {type: sim, command: "NORMAL", admin: "127.0.0.1:9101"}
     PT-10:                  # 부하 중 메타 배포
       during: {type: sleep, seconds: 1}
+  by_type:                  # 시트의 '유형'이 같으면 이것을 먼저 쓴다 (없으면 위 scenarios의 ID)
+    대외기관 응답 지연:
+      before: {type: sim, command: "DELAY 1500", admin: "127.0.0.1:9101"}
+      after:  {type: sim, command: "NORMAL", admin: "127.0.0.1:9101"}
+    부하 중 메타 배포:
+      during: {type: sleep, seconds: 1}
       # during: {type: shell, command: "curl -X POST http://meta-test/api/deploy/IF-FEP-001"}
 
 # 4단계 장애·복구 테스트
@@ -124,6 +130,13 @@ failover:
     DR-11:                  # 내부 네트워크 지연
       inject:  {type: sim, command: "DELAY 4000", admin: "127.0.0.1:9101"}
       recover: {type: sim, command: "NORMAL", admin: "127.0.0.1:9101"}
+  by_type:                  # 시트의 '장애 유형'이 같으면 이것을 먼저 쓴다 (없으면 위 scenarios의 ID)
+    대외 회선 단절:      {inject: {type: sim, command: "DOWN", admin: "127.0.0.1:9101"}, recover: {type: sim, command: "UP", admin: "127.0.0.1:9101"}}
+    대외기관 무응답:     {inject: {type: sim, command: "BLACKHOLE", admin: "127.0.0.1:9201"}, recover: {type: sim, command: "NORMAL", admin: "127.0.0.1:9201"}}
+    대외기관 회선 단절:  {inject: {type: sim, command: "DOWN", admin: "127.0.0.1:9201"}, recover: {type: sim, command: "UP", admin: "127.0.0.1:9201"}}
+    처리 후 응답 끊김:   {inject: {type: sim, command: "DROPREPLY", admin: "127.0.0.1:9101"}, recover: {type: sim, command: "NORMAL", admin: "127.0.0.1:9101"}}
+    내부 네트워크 지연:  {inject: {type: sim, command: "DELAY 4000", admin: "127.0.0.1:9101"}, recover: {type: sim, command: "NORMAL", admin: "127.0.0.1:9101"}}
+    # FEP 서버 다운:     {inject: {type: manual, message: "FEP 액티브 노드 전원을 내린 뒤 Enter"}, recover: {type: manual, message: "노드를 다시 올린 뒤 Enter"}}
     # DR-04:                # 실제 환경 예: 서버 다운은 운영자가 직접
     #   inject:  {type: manual, message: "FEP 액티브 노드 전원을 내린 뒤 Enter"}
     #   recover: {type: manual, message: "노드를 다시 올린 뒤 Enter"}

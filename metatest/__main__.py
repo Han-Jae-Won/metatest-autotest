@@ -45,6 +45,7 @@ def main(argv=None):
     ap.add_argument("--server", help="테스트 DB에 등록된 서버 이름 (설정 파일의 127.0.0.1·기본 포트를 이 서버 값으로 바꿈)")
     ap.add_argument("--merge", action="store_true", help="db-import: 기존 행을 지우지 않고 같은 ID만 갱신")
     ap.add_argument("--group", help="테스트 DB의 그룹 이름. 실행: 이 그룹만 / db-import·db-load: 이 그룹으로 넣음 / db-export: 이 그룹만")
+    ap.add_argument("--what", default="cases", help="generate: 만들 것 (쉼표) cases=테스트 케이스, perf=성능 시나리오, dr=장애복구 시나리오")
     ap.add_argument("--dataset", choices=["sample", "card"], help="db-load: sample=샘플 서버 연습, card=카드사 85개 인터페이스")
     ap.add_argument("-o", "--out", help="결과를 다른 파일에 저장 (기본: 입력 파일에 덮어쓰고 백업 생성)")
     ap.add_argument("--only", help="수행할 ID만 (쉼표 구분, 예: TC-FEP-001,PT-03)")
@@ -158,8 +159,12 @@ def run_steps(a, cfg, book):
     for step in steps:
         print(f"[{step}]")
         if step == "generate":
-            from . import generate
-            report["steps"][step] = {"added": generate.run(cfg, book)}
+            from . import generate, scenario_gen
+            what = [w.strip() for w in (a.what if a.command == "generate" else "cases").split(",")]
+            added = generate.run(cfg, book) if "cases" in what else 0
+            sc = scenario_gen.run(cfg, book, what) if {"perf", "dr"} & set(what) else {"perf": 0, "dr": 0}
+            print(f"  추가: 케이스 {added}건, 성능 시나리오 {sc['perf']}개, 장애복구 시나리오 {sc['dr']}개")
+            report["steps"][step] = {"added": added, "perf": sc["perf"], "dr": sc["dr"]}
         elif step == "functional":
             from . import functional
             stats, recs = functional.run(cfg, book, a.pending, only)
@@ -201,7 +206,9 @@ def write_report(rep, d):
     lines = [f"# 자동 테스트 실행 보고서 ({rep['started']})", "", f"- 테스트 문서: {rep['excel']}", ""]
     s = rep["steps"]
     if "generate" in s:
-        lines += [f"## 케이스 자동 생성", "", f"추가된 케이스 {s['generate']['added']}건", ""]
+        g = s["generate"]
+        lines += ["## 자동 생성", "", f"추가: 테스트 케이스 {g['added']}건, 성능 시나리오 {g.get('perf', 0)}개, "
+                                    f"장애복구 시나리오 {g.get('dr', 0)}개", ""]
     if "functional" in s:
         st = s["functional"]["stats"]
         lines += ["## 2단계 기능 테스트", "", f"성공 {st['성공']}건, 실패 {st['실패']}건, 건너뜀 {st['건너뜀']}건", "",

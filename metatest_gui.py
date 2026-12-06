@@ -40,6 +40,7 @@ JAR = SERVER_DIR / "target" / "sample-fep-server.jar"
 SETTINGS = ROOT / "gui_settings.json"
 DEFAULT_DB = ROOT / "metatest.db"
 SAMPLE_XLSX = ROOT / "samples" / "예시_테스트.xlsx"
+LOAD_DIR = ROOT / "loadtest"
 WIN = os.name == "nt"
 DEFAULT_MODEL = "claude-opus-5-5"
 
@@ -57,7 +58,7 @@ CMD_HELP = {
     "BLACKHOLE": "받기만 하고 응답 안 함 = 멈춤", "DROPREPLY": "처리 후 응답 직전 연결 끊기",
     "BUGDUP": "결함 흉내: 원장에 2번 기록", "RACEDUP": "결함 흉내: 중복 체크에 틈", "STATUS": "현재 상태 확인",
 }
-JOB_NAMES = {"generate": "케이스 자동 만들기", "functional": "기능 테스트", "performance": "성능 테스트", "failover": "장애·복구 테스트",
+JOB_NAMES = {"generate": "자동 만들기", "functional": "기능 테스트", "performance": "성능 테스트", "failover": "장애·복구 테스트",
              "all": "전체 테스트", "burst": "동시 발사", "export-load": "부하 스크립트 만들기"}
 ALL_GROUPS = "(모든 그룹)"
 PAGES = [("wizard", "🏠  단계별 진행"), ("data", "📋  테스트 데이터"), ("groups", "🗂  테스트 그룹"), ("server", "🖥  서버"),
@@ -433,7 +434,7 @@ class App(tk.Tk):
         threading.Thread(target=fn, args=a, daemon=True).start()
 
     # ================================================================== 작업 실행 (한 번에 하나)
-    def run_job(self, cmd, extra=(), need_server=True):
+    def run_job(self, cmd, extra=(), need_server=True, on_done=None):
         if self.job and self.job.alive():
             messagebox.showinfo("실행 중", f"'{self.st.get('job')}' 작업이 아직 실행 중입니다. 끝나거나 중지한 뒤 실행하세요.")
             return False
@@ -471,6 +472,8 @@ class App(tk.Tk):
                 if self.pages["data"].winfo_ismapped():
                     self.data_load()
                 self.log("GUI", f"{name} 끝 ({time.time() - self.job_t0:.0f}초, 코드 {code})")
+                if on_done:
+                    on_done(code)
             self.ui(fin)
         self.job = Proc(cmd, args, ROOT, self.out_q, done)
         self.st.set("job", name)
@@ -500,7 +503,7 @@ class App(tk.Tk):
         self.wiz_steps = [
             ("서버 준비", "테스트할 상대 서버를 켭니다."),
             ("테스트 데이터 확인", "무엇을 테스트할지(인터페이스·케이스) 확인합니다."),
-            ("케이스 자동 만들기", "인터페이스마다 기본 테스트 케이스를 만듭니다. (선택)"),
+            ("자동 만들기", "케이스·성능 시나리오·장애복구 시나리오를 만듭니다. (선택)"),
             ("기능 테스트", "한 건씩 보내서 정해진 대로 응답하는지 봅니다."),
             ("성능 테스트", "거래를 많이 보내서 속도·처리량을 잽니다."),
             ("장애·복구 테스트", "고장을 일부러 내고, 거래를 잃거나 두 번 처리하지 않는지 봅니다."),
@@ -648,15 +651,27 @@ class App(tk.Tk):
 
     def _wz_generate(self, p):
         st = self._wz_status(p)
-        self._wz_job_buttons(p, "generate", "케이스 자동 만들기", need_server=False)
+        v_c, v_p, v_d = tk.BooleanVar(value=True), tk.BooleanVar(value=True), tk.BooleanVar(value=True)
+
+        def extra():
+            what = [k for k, v in (("cases", v_c), ("perf", v_p), ("dr", v_d)) if v.get()]
+            return ["--what", ",".join(what or ["cases"])]
+        self._wz_job_buttons(p, "generate", "자동 만들기", extra, need_server=False)
+        opt = ttk.Frame(p)
+        opt.pack(fill=tk.X, pady=6)
+        ttk.Checkbutton(opt, text="테스트 케이스 – 케이스가 하나도 없는 인터페이스만 (구분·연계 방식별 표준 케이스)", variable=v_c).pack(anchor="w")
+        ttk.Checkbutton(opt, text="성능 시나리오 – 기준선·평시·피크·단계 증가·스트레스·내구 등 (연계 종류에 맞게)", variable=v_p).pack(anchor="w")
+        ttk.Checkbutton(opt, text="장애·복구 시나리오 – 회선 단절·무응답·프로세스 종료·큐 장애·DB 장애 등 (연계 종류에 맞게)", variable=v_d).pack(anchor="w")
+        ttk.Button(p, text="? 무엇을 기준으로 만드나요", command=lambda: self.show_help("criteria")).pack(anchor="w", pady=(2, 0))
 
         def update():
             s = self.st.get("summary") or {}
-            st.configure(text=f"지금 케이스 {s.get('케이스', 0)}건. 인터페이스 목록에 있는데 케이스가 하나도 없는 인터페이스만 새로 만듭니다.",
+            st.configure(text=f"지금 케이스 {s.get('케이스', 0)}건, 성능 시나리오 {s.get('성능', 0)}개, 장애·복구 시나리오 {s.get('장애복구', 0)}개.",
                          fg=COLORS["ink"])
         self.wiz_dyn["update"] = update
-        self._wz_info(p, ["이미 케이스가 있는 인터페이스는 건드리지 않으니 여러 번 눌러도 됩니다.",
-                          "만든 뒤 '테스트 데이터'에서 내용을 고칠 수 있습니다. 필요 없으면 이 단계는 건너뛰어도 됩니다."])
+        self._wz_info(p, ["인터페이스 목록(구분 FEP/EAI, 연계 방식 동기/비동기/배치)을 보고 만듭니다. 이미 있는 것은 건드리지 않으니 여러 번 눌러도 됩니다.",
+                          "성능 시나리오의 부하는 '목표 TPS 대비 %'로 들어가고, 판정 기준은 성능 표 위쪽 기준값을 씁니다.",
+                          "만든 뒤 '테스트 데이터'에서 고치거나 지울 수 있습니다. 필요 없으면 이 단계는 건너뛰어도 됩니다."])
 
     def _wz_functional(self, p):
         st = self._wz_status(p)
@@ -694,7 +709,7 @@ class App(tk.Tk):
         self.wiz_dyn["update"] = update
         self._wz_info(p, ["실패한 케이스는 '결함 관리'에 자동으로 등록됩니다.",
                           "실패 원인은 '결과·로그'에서 거래번호로 전문 로그를 찾아 확인합니다.",
-                          "연습용 샘플에는 일부러 실패하는 케이스(TC-FEP-099)가 하나 있습니다."])
+                          "연습용 샘플에는 일부러 실패하는 케이스(샘플 서버 연습 그룹의 TC-SMP-X99)가 하나 있습니다."])
 
     def _wz_perf(self, p):
         st = self._wz_status(p)
@@ -710,10 +725,8 @@ class App(tk.Tk):
         b = ttk.Frame(p)
         b.pack(fill=tk.X, pady=4)
         ttk.Button(b, text="성능 시나리오·기준값 보기", command=lambda: self.open_table(DB.SHEET_PERF)).pack(side=tk.LEFT)
-        self.advanced(ttk.Button(b, text="JMeter·k6 스크립트 만들기", command=lambda: self.run_job("export-load", ["--out-dir", "loadtest"], False)),
-                      side=tk.LEFT, padx=8)
-        if self.st.get("mode") == "고급":
-            self.adv[-1][0].pack(side=tk.LEFT, padx=8)
+        ttk.Button(b, text="JMeter·k6 스크립트 만들기", command=self.export_load).pack(side=tk.LEFT, padx=8)
+        ttk.Button(b, text="📂 스크립트 폴더 열기", command=lambda: self.open_path(LOAD_DIR)).pack(side=tk.LEFT)
 
         def update():
             s = self.st.get("summary") or {}
@@ -1785,6 +1798,7 @@ class App(tk.Tk):
         tip(ttk.Button(a, text="원장 현황", command=lambda: self._http_get("/ledger", "원장 상태별 건수")), "상태별 건수").pack(side=tk.LEFT)
         tip(ttk.Button(a, text="기관 대사", command=self.recon), "FEP 원장과 가상 기관 원장을 하나씩 비교").pack(side=tk.LEFT, padx=4)
         ttk.Button(top, text="결과 폴더", command=lambda: self.open_path(ROOT / "results")).pack(side=tk.RIGHT)
+        ttk.Button(top, text="부하 스크립트 폴더", command=lambda: self.open_path(LOAD_DIR)).pack(side=tk.RIGHT, padx=4)
         ttk.Button(top, text="로그 폴더", command=lambda: self.open_path(SERVER_DIR / "logs")).pack(side=tk.RIGHT, padx=4)
         pw = ttk.PanedWindow(p, orient=tk.HORIZONTAL)
         pw.pack(fill=tk.BOTH, expand=True, pady=8)
@@ -1842,6 +1856,16 @@ class App(tk.Tk):
             elif ln.startswith(("#", "---")):
                 tag = "h"
             self.res_view.insert(tk.END, ln + "\n", tag)
+
+    def export_load(self):
+        def done(code):
+            if code == 0 and LOAD_DIR.exists():
+                files = sorted(x.name for x in LOAD_DIR.iterdir() if x.is_file())
+                self.log("GUI", f"부하 스크립트 {len(files)}개: {LOAD_DIR}")
+                self.open_path(LOAD_DIR)
+            elif code != 0:
+                messagebox.showwarning("부하 스크립트", "스크립트를 만들지 못했습니다. 아래 '실행 출력 보기'에서 이유를 확인하세요.")
+        self.run_job("export-load", ["--out-dir", str(LOAD_DIR)], False, on_done=done)
 
     def open_path(self, p):
         p = Path(p)

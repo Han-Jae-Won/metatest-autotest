@@ -118,7 +118,8 @@ def run(cfg, book, scale=1.0, only=None, log=print):
         sid = str(t.get(r, "시나리오 ID"))
         if only and sid not in only:
             continue
-        sc_conf = scs.get(sid, {})
+        # 유형별 설정(by_type)이 먼저, 없으면 시나리오 ID별 설정 (자동 생성 ID가 예전 ID와 겹쳐도 유형이 맞는 장애를 씀)
+        sc_conf = (cfg.get("performance", {}).get("by_type") or {}).get(str(t.get(r, "유형", "") or "").strip()) or scs.get(sid, {})
         if sc_conf.get("skip"):
             log(f"  {sid}: 설정에서 제외")
             continue

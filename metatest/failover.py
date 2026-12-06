@@ -152,9 +152,10 @@ def run(cfg, book, only=None, log=print):
         sid = str(t.get(r, "시나리오 ID"))
         if only and sid not in only:
             continue
-        sc = scs.get(sid)
+        # 장애 유형별 설정(by_type)이 먼저, 없으면 시나리오 ID별 설정
+        sc = (fc.get("by_type") or {}).get(str(t.get(r, "장애 유형", "") or "").strip()) or scs.get(sid)
         if not sc:
-            log(f"  {sid}: 설정 파일에 장애 유발 방법이 없어 건너뜀")
+            log(f"  {sid}: 설정 파일에 장애 유발 방법이 없어 건너뜀 (failover.scenarios의 ID 또는 failover.by_type의 장애 유형으로 추가)")
             continue
         log(f"  {sid}: 부하 {load_tps:.0f}TPS에서 장애 유발")
         res = asyncio.run(run_scenario(cfg, sc, load_tps, log))
