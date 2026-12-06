@@ -29,8 +29,8 @@ def _num(v, default):
         return default
 
 
-def collect(cfg, book, modes=("동기",)):
-    t = book.table(X.SHEET_IFS, "인터페이스 ID")
+def normal_data(book, with_expect=False):
+    """인터페이스마다 첫 '정상' 케이스의 요청 데이터 (부하용 기본 거래). with_expect면 (데이터, 기대 응답코드 목록)."""
     normal = {}
     if book.has_sheet(X.SHEET_CASES):
         c = book.table(X.SHEET_CASES, "TC ID")
@@ -40,9 +40,32 @@ def collect(cfg, book, modes=("동기",)):
                 try:
                     d = json.loads(str(req))
                     if isinstance(d, dict) and not d.get("_mode"):
-                        normal[iid] = {k: v for k, v in d.items() if not k.startswith("_")}
+                        exp = [x.strip() for x in str(c.get(r, "기대 응답코드", "") or "").split("|") if x.strip()]
+                        normal[iid] = ({k: v for k, v in d.items() if not k.startswith("_")}, exp)
                 except json.JSONDecodeError:
                     pass
+    return normal if with_expect else {k: v[0] for k, v in normal.items()}
+
+
+def parse_targets(text):
+    """'IF-FEP-001 70, IF-EAI-003 30' / 'IF-FEP-001:70' / 'IF-FEP-001' → [(ID, 비율)] (비율 없으면 1)."""
+    out = []
+    for part in re.split(r"[,;\n]+", str(text or "")):
+        part = part.strip()
+        if not part:
+            continue
+        m = re.match(r"^(\S+?)\s*(?:[:=]|\s)\s*(\d+(?:\.\d+)?)\s*%?$", part)
+        out.append((m.group(1), float(m.group(2))) if m else (part.split()[0], 1.0))
+    return [(i, w) for i, w in out if w > 0]
+
+
+def is_single(text):
+    return "1개" in str(text or "") or "단일" in str(text or "")
+
+
+def collect(cfg, book, modes=("동기",)):
+    t = book.table(X.SHEET_IFS, "인터페이스 ID")
+    normal = normal_data(book)
     out = []
     default_data = cfg.get("loadgen", {}).get("default_data", {"amount": 10000})
     for r in t.rows():
@@ -307,7 +330,10 @@ def perf_scenarios(book):
             dur = parse_duration(dur_text)
         except Exception:
             dur = 600
-        out.append({"id": sid, "name": str(g(r, "유형", "") or ""), "user": is_user_mode(g(r, "부하 방식", "")),
+        targets = parse_targets(g(r, "보낼 인터페이스 (비율)", ""))
+        if targets and is_single(g(r, "보낼 대상", "")):
+            targets = targets[:1]
+        out.append({"id": sid, "name": str(g(r, "유형", "") or ""), "user": is_user_mode(g(r, "부하 방식", "")), "targets": targets,
                     "level": _num(g(r, "부하 수준 (목표 대비)"), 1.0), "duration": int(dur or 600),
                     "users": int(_num(g(r, "동시 사용자 수"), 10)), "ramp": int(_num(g(r, "다 채우는 시간 (초)"), 0)),
                     "loops": int(_num(g(r, "1명당 보낼 횟수"), 1)), "think": int(_num(g(r, "생각 시간 (ms)"), 0))})
@@ -317,8 +343,27 @@ def perf_scenarios(book):
 def jmeter_scenario(cfg, itfs, crit, sc):
     """시나리오 1개 = jmx 1개. 동시 사용자 방식이면 쓰레드 그룹 값(사용자 수·Ramp-up·루프) 그대로,
     초당 건수 방식이면 목표 TPS × 부하 수준으로 처리량을 묶는다. 모든 값은 -J로 바꿀 수 있다."""
-    smp = ('<SwitchController guiclass="SwitchControlGui" testclass="SwitchController" testname="인터페이스 무작위 선택" enabled="true">'
-           + _s("SwitchController.value", "${__Random(0," + str(len(itfs) - 1) + ")}") + '</SwitchController><hashTree>'
+    mix_note = ""
+    if sc.get("targets"):                           # 화면에서 고른 인터페이스·비율이 있으면 그것만
+        by_id = {i["id"]: i for i in itfs}
+        pick = [(by_id[i], w) for i, w in sc["targets"] if i in by_id]
+        if pick:
+            itfs = [p[0] for p in pick]
+            tot, acc, cuts = sum(w for _, w in pick), 0.0, []
+            for _, w in pick[:-1]:
+                acc += w
+                cuts.append(acc / tot)
+            expr = str(len(pick) - 1)
+            for k in range(len(cuts) - 1, -1, -1):
+                expr = f"(r<{cuts[k]:.6f}?{k}:{expr})"
+            sel = "${__groovy(def r=Math.random(); " + expr + ")}" if len(pick) > 1 else "0"
+            mix_note = " / " + " · ".join(f"{p[0]['id']} {p[1] / tot:.0%}" for p in pick)
+        else:
+            sel = "${__Random(0," + str(len(itfs) - 1) + ")}"
+    else:
+        sel = "${__Random(0," + str(len(itfs) - 1) + ")}"
+    smp = ('<SwitchController guiclass="SwitchControlGui" testclass="SwitchController" testname="인터페이스 선택 (비율대로)" enabled="true">'
+           + _s("SwitchController.value", sel) + '</SwitchController><hashTree>'
            + "".join(_sampler(cfg, i) for i in itfs) + "</hashTree>")
     think = ""
     if sc.get("think"):
@@ -331,7 +376,7 @@ def jmeter_scenario(cfg, itfs, crit, sc):
                 + (f"{loops}회 (총 {sc['users'] * loops}건)" if loops > 0 else f"{sc['duration']}초 동안 계속"))
         body = (_thread_group(name, "${__P(threads," + str(sc["users"]) + ")}", "${__P(rampup," + str(sc["ramp"]) + ")}",
                               "${__P(loops," + str(loops) + ")}", dur) + "<hashTree>" + think + smp + "</hashTree>")
-        title = f"{sc['id']} {sc['name']} - 동시 사용자 방식"
+        title = f"{sc['id']} {sc['name']} - 동시 사용자 방식{mix_note}"
     else:
         tps = max(1, round(crit["tps"] * (sc["level"] or 1.0)))
         threads = max(10, tps)
@@ -340,8 +385,31 @@ def jmeter_scenario(cfg, itfs, crit, sc):
                 + '<ConstantThroughputTimer guiclass="TestBeanGUI" testclass="ConstantThroughputTimer" testname="초당 보낼 건수 (-Jtps)" enabled="true">'
                 + '<intProp name="calcMode">2</intProp>' + _s("throughput", "${__jexl3(${__P(tps," + str(tps) + ")} * 60)}")
                 + '</ConstantThroughputTimer><hashTree/>' + think + smp + "</hashTree>")
-        title = f"{sc['id']} {sc['name']} - 초당 {tps}건"
+        title = f"{sc['id']} {sc['name']} - 초당 {tps}건{mix_note}"
     return _plan(title, body)
+
+
+def scenario_guide(scs, crit, itfs):
+    """시나리오마다 JMeter·k6 실행 명령 (초보자용 설명 포함)."""
+    have = {i["id"] for i in itfs}
+    lines = ["성능 시나리오별 실행 방법 (자동 생성)", "",
+             "JMeter: jmeter -n -t scenario_<ID>.jmx -l 결과.jtl -e -o 보고서폴더",
+             "k6    : k6 run -e ... load_k6.js   (k6는 HTTP 인터페이스만 보냄. TCP·전문은 JMeter로)", ""]
+    for sc in scs:
+        tg = [(i, w) for i, w in sc.get("targets") or [] if i in have]
+        mix = ",".join(f"{i}:{w:g}" for i, w in tg)
+        what = ("보낼 인터페이스: " + ", ".join(f"{i} {w:g}" for i, w in tg)) if tg else "보낼 인터페이스: 전체 (고르게)"
+        lines.append(f"[{sc['id']}] {sc['name']}  -  {what}")
+        lines.append(f"  JMeter: jmeter -n -t scenario_{re.sub(r'[^0-9A-Za-z_-]', '_', sc['id'])}.jmx -l {sc['id']}.jtl")
+        m = f" -e MIX={mix}" if mix else ""
+        if sc["user"]:
+            lp = f"-e LOOPS={sc['loops']}" if sc["loops"] > 0 else f"-e LOOPS=0 -e DURATION={sc['duration']}s"
+            lines.append(f"  k6    : k6 run -e SCENARIO=users -e USERS={sc['users']} -e RAMP={sc['ramp']}s {lp}{m} load_k6.js")
+        else:
+            tps = max(1, round(crit["tps"] * (sc["level"] or 1.0)))
+            lines.append(f"  k6    : k6 run -e SCENARIO=mix -e TPS={tps} -e DURATION={sc['duration']}s{m} load_k6.js")
+        lines.append("")
+    return "\n".join(lines)
 
 
 def jmeter_burst(cfg, itf, n):
@@ -370,6 +438,8 @@ K6_TMPL = r'''// 자동 생성: python -m metatest export-k6   (인터페이스�
 //   k6 run -e SCENARIO=mix   -e TPS=__TPS__ -e DURATION=10m load_k6.js     인터페이스 혼합 일정 부하
 //   k6 run -e SCENARIO=ramp  -e TPS=__TPS__ load_k6.js                     목표의 50%→200% 단계 증가
 //   k6 run -e SCENARIO=burst -e BURST=50 -e IF=__FIRST__ load_k6.js        같은 거래번호 동시 발사 (승인 1건 이하여야 통과)
+//   k6 run -e SCENARIO=users -e USERS=100 -e LOOPS=10 load_k6.js           동시 사용자 100명이 1명당 10번
+//   시나리오별 명령은 '시나리오별_실행방법.txt' 참고 (MIX=보낼 인터페이스:비율)
 __EXCLUDED__
 import http from 'k6/http';
 import { check } from 'k6';
@@ -384,6 +454,21 @@ const TPS = Number(__ENV.TPS || __TPS__);
 const SCENARIO = __ENV.SCENARIO || 'mix';
 const BURST = Number(__ENV.BURST || 30);
 
+// 보낼 인터페이스·비율: -e MIX=IF-EAI-001:70,IF-EAI-003:30  (비우면 모든 인터페이스를 고르게)
+const MIX = (__ENV.MIX || '').split(',').map(x => x.trim()).filter(x => x).map(x => {
+  const [id, w] = x.split(':'); return { itf: INTERFACES.find(i => i.id === id), w: Number(w || 1) };
+}).filter(m => m.itf && m.w > 0);
+const MIX_TOTAL = MIX.reduce((a, m) => a + m.w, 0);
+function pick() {
+  if (!MIX.length) return INTERFACES[Math.floor(Math.random() * INTERFACES.length)];
+  let r = Math.random() * MIX_TOTAL;
+  for (const m of MIX) { if ((r -= m.w) < 0) return m.itf; }
+  return MIX[MIX.length - 1].itf;
+}
+// 동시 사용자 방식: -e SCENARIO=users -e USERS=100 -e RAMP=10s -e LOOPS=10  (LOOPS=0이면 DURATION 동안 계속)
+const USERS = Number(__ENV.USERS || 10);
+const LOOPS = Number(__ENV.LOOPS || 0);
+
 const approved = new Counter('burst_approved');
 const bizFail = new Counter('biz_fail');
 
@@ -396,6 +481,10 @@ const scenarios = {
             { target: Math.round(TPS * x), duration: __ENV.STEP_RAMP || '30s' },
             { target: Math.round(TPS * x), duration: __ENV.STEP || '10m' }]) },
   burst: { executor: 'per-vu-iterations', vus: BURST, iterations: 1, maxDuration: '1m' },
+  users: LOOPS > 0
+    ? { executor: 'per-vu-iterations', vus: USERS, iterations: LOOPS, maxDuration: __ENV.MAXDUR || '1h' }
+    : { executor: 'ramping-vus', startVUs: 0, stages: [{ duration: __ENV.RAMP || '10s', target: USERS },
+                                                       { duration: __ENV.DURATION || '10m', target: USERS }] },
 };
 
 export const options = {
@@ -449,7 +538,7 @@ export default function (data) {
     check(code, { '승인 또는 중복 거절': c => OK.includes(c) || DUP.includes(c) });
     return;
   }
-  const itf = INTERFACES[Math.floor(Math.random() * INTERFACES.length)];
+  const itf = pick();
   const { res, code } = send(itf, txn());
   const ok = check(res, { [`${itf.id} 응답코드 정상`]: () => OK.includes(code) });
   if (!ok) bizFail.add(1, { if_id: itf.id });
@@ -509,6 +598,9 @@ def export(cfg, book, out_dir, what=("jmeter", "k6"), burst_if=None, burst_n=30,
             open(p, "w", encoding="utf-8").write(jmeter_scenario(cfg, itfs, crit, sc))
             files.append(p)
         if scs:
+            p = os.path.join(out_dir, "시나리오별_실행방법.txt")
+            open(p, "w", encoding="utf-8").write(scenario_guide(scs, crit, itfs))
+            files.append(p)
             log(f"  성능 시나리오별 스크립트 {len(scs)}개 (동시 사용자 방식 {sum(x['user'] for x in scs)}개, "
                 f"초당 건수 방식 {sum(not x['user'] for x in scs)}개)")
         log(f"  JMeter: 인터페이스 {len(itfs)}개 (TCP {sum(i['conf'].get('protocol','tcp')=='tcp' for i in itfs)}, "

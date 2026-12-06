@@ -760,6 +760,9 @@ class App(tk.Tk):
         ttk.Radiobutton(opt, text="실제 측정 (표에 적힌 시간 그대로, 수십 분 이상)", value="full", variable=v_quick).pack(anchor="w")
         b = ttk.Frame(p)
         b.pack(fill=tk.X, pady=4)
+        tip(ttk.Button(b, text="🧭 쉬운 설정으로 시나리오 만들기", style="Primary.TButton", command=lambda: self.perf_wizard()),
+            "① 무엇을(인터페이스 1개/여러 개 섞기) ② 얼마나 ③ 얼마 동안 ④ 기준을 차례로 고릅니다. 기준선·목표·조금씩 늘리기 같은 템플릿도 있음"
+            ).pack(side=tk.LEFT, padx=(0, 8))
         ttk.Button(b, text="성능 시나리오·기준값 보기", command=lambda: self.open_table(DB.SHEET_PERF)).pack(side=tk.LEFT)
         ttk.Button(b, text="JMeter·k6 스크립트 만들기", command=self.export_load).pack(side=tk.LEFT, padx=8)
         ttk.Button(b, text="📂 스크립트 폴더 열기", command=lambda: self.open_path(LOAD_DIR)).pack(side=tk.LEFT)
@@ -853,6 +856,8 @@ class App(tk.Tk):
             "고른 인터페이스의 엔드포인트와 HTTP 메서드를 한꺼번에 채웁니다 (TCP가 아닌 인터페이스는 꼭 있어야 실행)").pack(side=tk.LEFT, padx=(6, 0))
         tip(ttk.Button(btn, text="🖥 서버 지정", command=self.data_assign_server),
             "인터페이스 목록에서 고른 인터페이스(여러 개 가능)를 보낼 서버를 정합니다. 비우면 기본 서버").pack(side=tk.LEFT, padx=(6, 0))
+        self.btn_wizard = tip(ttk.Button(btn, text="🧭 쉬운 설정", style="Primary.TButton", command=self.data_perf_wizard),
+                              "성능 시나리오를 쉬운 화면에서 만들거나 고칩니다 (고른 줄이 있으면 그 줄을 고침)")
         self.sel_send = ttk.Button(btn, text="✉ 1건 보내 보기", command=self.data_try_case)
         self.sel_send.pack(side=tk.LEFT, padx=6)
         self.legend = ttk.Label(p, text="줄 색: 초록 = 성공·적합·종료, 빨강 = 실패·부적합, 주황 = 아직 안 함·처리 중", style="Hint.TLabel")
@@ -905,6 +910,10 @@ class App(tk.Tk):
             self.sel_send.pack(side=tk.LEFT, padx=6)
         else:
             self.sel_send.pack_forget()
+        if sheet == DB.SHEET_PERF:
+            self.btn_wizard.pack(side=tk.LEFT, padx=6)
+        else:
+            self.btn_wizard.pack_forget()
         self._settings_box(sheet)
 
     def _settings_box(self, sheet):
@@ -985,8 +994,27 @@ class App(tk.Tk):
         extra = {"요청 데이터": ("📝 입력 에디터 (JSON·XML·전문)", self._case_editor)} if sheet == DB.SHEET_CASES else None
         RowDialog(self, title, cols, values, save, readonly=self._readonly_cols(sheet), fam=self.fam, extra_buttons=extra)
 
+    def perf_wizard(self, rowid=None):
+        from metatest.perf_wizard import PerfWizard
+        PerfWizard(self, rowid, self.db.get_row(DB.SHEET_PERF, rowid) if rowid else None)
+
+    def data_perf_wizard(self):
+        sel = self.grid_data.selected()
+        self.perf_wizard(sel[0] if sel else None)
+
+    def run_perf_ids(self, ids, scale):
+        """성능 시나리오 몇 개를 바로 실행하고 끝나면 표를 다시 읽는다 (쉬운 설정 화면에서 씀)."""
+        def after(code):
+            if self.v_sheet.get() == DB.SHEET_PERF:
+                self.data_load(keep_scroll=True)
+        self.log("GUI", f"성능 시나리오 실행: {', '.join(ids)}" + (" (빠른 점검)" if scale < 1 else " (실제 측정)"))
+        self.run_job("performance", ["--only", ",".join(ids)] + (["--scale", str(scale)] if scale != 1 else []), on_done=after)
+
     def data_add(self):
         sheet = self.v_sheet.get()
+        if sheet == DB.SHEET_PERF:                   # 성능 시나리오는 쉬운 설정 화면으로
+            self.perf_wizard()
+            return
         key = DB.SHEETS[sheet][0]
         init = {key: self._next_id(sheet)}
         if sheet == DB.SHEET_CASES:
@@ -1017,6 +1045,9 @@ class App(tk.Tk):
             messagebox.showinfo("고치기", "고칠 줄을 먼저 누르세요.")
             return
         sheet = self.v_sheet.get()
+        if sheet == DB.SHEET_PERF:
+            self.perf_wizard(sel[0])
+            return
         self._dialog(sheet, sel[0], self.db.get_row(sheet, sel[0]), f"{FRIENDLY[sheet]} – 고치기")
 
     def data_copy(self):

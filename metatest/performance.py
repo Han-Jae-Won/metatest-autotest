@@ -46,6 +46,35 @@ async def _cpu_sampler(cmd, out, stop):
             pass
 
 
+def sheet_targets(cfg, book, t, r, log):
+    """성능 시나리오 줄의 '보낼 대상'·'보낼 인터페이스 (비율)' → LoadRun mix. 비어 있으면 None (설정 파일 mix 사용)."""
+    from .loadgen import normal_data, parse_targets, is_single
+    text = t.get(r, "보낼 인터페이스 (비율)", "") if t.has("보낼 인터페이스 (비율)") else ""
+    targets = parse_targets(text)
+    if not targets:
+        return None
+    if is_single(t.get(r, "보낼 대상", "") if t.has("보낼 대상") else "") and len(targets) > 1:
+        log(f"    '인터페이스 1개만'인데 {len(targets)}개가 적혀 있어 첫 번째({targets[0][0]})만 보냅니다")
+        targets = targets[:1]
+    normal = normal_data(book, with_expect=True)
+    default = cfg.get("loadgen", {}).get("default_data", {"amount": 10000})
+    mix, nodata = [], []
+    for iid, w in targets:
+        data, exp = normal.get(iid, (None, []))
+        if data is None:
+            nodata.append(iid)
+            data = default
+        m = {"if_id": iid, "weight": w, "data": dict(data)}
+        if exp:
+            m["expect"] = exp
+        mix.append(m)
+    tot = sum(w for _, w in targets)
+    log("    보낼 인터페이스: " + ", ".join(f"{i} {w / tot:.0%}" for i, w in targets))
+    if nodata:
+        log(f"    정상 케이스 요청 데이터가 없어 기본값({default})으로 보냄: {', '.join(nodata)}")
+    return mix
+
+
 USER_MODE = "동시 사용자(JMeter 방식)"
 TPS_MODE = "초당 건수(TPS)"
 
@@ -99,8 +128,18 @@ async def run_users_scenario(cfg, sc_conf, users, ramp, loops, duration, think_m
     if errs:
         notes.append("오류 분포: " + ", ".join(f"{k} {v}건" for k, v in sorted(errs.items(), key=lambda x: -x[1])[:5]))
     notes.append(f"총 {s['count']}건 송신, 실제 수행 {elapsed:.0f}초")
+    notes.append(mix_counts(load.results))
     s["elapsed"] = elapsed
     return s, "; ".join(notes)
+
+
+def mix_counts(results):
+    """실제로 보낸 인터페이스별 건수 (비율이 의도대로 나갔는지 확인용)."""
+    cnt = {}
+    for if_id, _, _ in results:
+        cnt[if_id] = cnt.get(if_id, 0) + 1
+    tot = sum(cnt.values()) or 1
+    return "인터페이스별: " + ", ".join(f"{k} {v}건({v / tot:.0%})" for k, v in sorted(cnt.items(), key=lambda x: -x[1]))
 
 
 def short_mark(scale, design_sec, real_sec):
@@ -172,6 +211,7 @@ async def run_scenario(cfg, sc_conf, target_tps, level, duration, ramp, limits, 
     if errs:
         notes.append("오류 분포: " + ", ".join(f"{k} {v}건" for k, v in sorted(errs.items(), key=lambda x: -x[1])[:5]))
     notes.append(f"총 {s['count']}건 송신, 실제 수행 {duration * scale:.0f}초" + (f" (설계 {duration:.0f}초의 {scale:g}배)" if scale != 1 else ""))
+    notes.append(mix_counts(load.results))
     return s, "; ".join(notes)
 
 
@@ -214,11 +254,16 @@ def run(cfg, book, scale=1.0, only=None, log=print):
         else:
             log(f"  {sid}: 목표 {target * level:.0f}TPS, {duration * scale:.0f}초" + (" (단계 증가)" if ramp else ""))
         from .db import server_view
+        sheet_mix = sheet_targets(cfg, book, t, r, log)
+        if sheet_mix:                                # 화면(표)에서 고른 인터페이스·비율이 설정 파일 mix보다 우선
+            sc_conf = dict(sc_conf, mix=sheet_mix)
         mix = sc_conf.get("mix") or cfg.get("performance", {}).get("mix") or []
         view = server_view(cfg, [m.get("if_id") for m in mix])
         if view is not cfg:                          # 거래가 모두 같은 '대상 서버'로 가면 장애 유발·관리 포트도 그 서버로
             pc = view.get("performance", {})
             sc_conf = (pc.get("by_type") or {}).get(str(t.get(r, "유형", "") or "").strip()) or pc.get("scenarios", {}).get(sid, {})
+            if sheet_mix:
+                sc_conf = dict(sc_conf, mix=sheet_mix)
             log(f"    대상 서버: {view.get('_server')}")
         try:
             if user_mode:
