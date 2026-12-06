@@ -59,6 +59,20 @@ public class AdminServer {
                 String[] cmd = (line == null || line.isBlank()) ? new String[]{"STATUS"} : line.trim().split("\\s+");
                 cmd[0] = cmd[0].toUpperCase();
                 String res;
+                if ("SHUTDOWN".equals(cmd[0])) {                  // 테스트 툴의 '새 버전으로 다시 켜기'가 예전 서버를 끌 때
+                    OutputStream o = s.getOutputStream();
+                    o.write("OK shutting down\n".getBytes(StandardCharsets.UTF_8));
+                    o.flush();
+                    log.warn("[{}] 관리 명령 SHUTDOWN -> 서버 종료", name);
+                    Thread.ofPlatform().start(() -> {
+                        try {
+                            Thread.sleep(300);
+                        } catch (InterruptedException ignored) {
+                        }
+                        System.exit(0);
+                    });
+                    continue;
+                }
                 try {
                     res = handler.apply(cmd);
                 } catch (RuntimeException e) {

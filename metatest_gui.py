@@ -45,6 +45,10 @@ SAMPLE_XLSX = ROOT / "samples" / "예시_테스트.xlsx"
 LOAD_DIR = ROOT / "loadtest"
 WIN = os.name == "nt"
 DEFAULT_MODEL = "claude-opus-5-5"
+SAMPLE_MIN_VERSION = "2026.12.06.5"     # 이 툴이 기대하는 샘플 서버 버전 (/server-info). 낮으면 '새 버전으로 다시 켜기' 안내
+HTTP_HINT = {"404": "없는 주소 (엔드포인트 확인)", "405": "허용되지 않은 방식 (HTTP 메서드 확인)", "400": "잘못된 요청",
+             "401": "인증 필요", "403": "권한 없음", "415": "지원하지 않는 형식 (요청 형식 확인)", "500": "서버 내부 오류",
+             "502": "게이트웨이 오류", "503": "서버 사용 불가"}
 
 PORT_ROLES = [  # (서버 표의 열, 표시 이름, 관리 포트 여부, 설명)
     ("FEP 포트", "FEP 전문", False, "테스트 전문을 받는 곳"),
@@ -353,7 +357,7 @@ class App(tk.Tk):
         self.btn_console.pack(side=tk.RIGHT)
         self.sb_last = tk.Label(bar, text="", bg=COLORS["bar"], fg=COLORS["muted"], font=(self.fam, 9), anchor="e")
         self.sb_last.pack(side=tk.RIGHT, padx=10, fill=tk.X, expand=True)
-        self.st.on(["server", "ready", "other_servers"], lambda k, v: self._sb_server())
+        self.st.on(["server", "ready", "other_servers", "server_ver"], lambda k, v: self._sb_server())
         self.st.on("job", lambda k, v: self._sb_job())
         self.st.on("summary", lambda k, v: self._sb_summary())
         self.st.on("last_run", lambda k, v: self._sb_job())
@@ -369,6 +373,10 @@ class App(tk.Tk):
             extra = f"   ·   인터페이스별 서버 {len(ot)}개" + (f" (꺼짐·미등록: {', '.join(down)})" if down else " 모두 켜짐")
             if down:
                 color = COLORS["warn"]
+        sv = self.st.get("server_ver") or ""
+        if sv.startswith("old") and ready == "준비 완료":
+            extra += "   ·   ⚠ 예전 버전 샘플 서버 (서버 화면 [🔄 새 버전으로 다시 켜기])"
+            color = COLORS["bad"]
         self.sb_server.configure(text=f"● {srv}: {ready}{extra}   ·   그룹: {self.st.get('group') or '전체'}", fg=color)
 
     def _sb_job(self):
@@ -1393,6 +1401,9 @@ class App(tk.Tk):
         self.lbl_cur_srv.pack(side=tk.LEFT)
         ttk.Button(row, text="■ 끄기", style="Danger.TButton", command=self.stop_server).pack(side=tk.RIGHT)
         ttk.Button(row, text="▶ 켜기", style="Good.TButton", command=self.start_server).pack(side=tk.RIGHT, padx=6)
+        tip(ttk.Button(row, text="🔄 새 버전으로 다시 켜기", command=self.restart_server),
+            "샘플 서버를 새 jar로 바꿔 다시 켭니다: 더 새 sample-fep-server.jar를 찾아 복사 → 떠 있는 예전 서버 끄기 → 다시 켜기 (내 PC·도커)"
+            ).pack(side=tk.RIGHT)
         self.advanced(ttk.Button(row, text="도커 로그", command=lambda: self.run_cmd("docker", ["docker", "compose", "logs", "--tail", "100"], SERVER_DIR)),
                       side=tk.RIGHT)
         self.advanced(ttk.Button(row, text="jar 빌드", command=lambda: self.run_cmd("maven", ["mvn.cmd" if WIN else "mvn", "-B", "package", "-DskipTests"], SERVER_DIR)),
@@ -1538,6 +1549,11 @@ class App(tk.Tk):
                 res[name] = (up, info)
             n_up = sum(u for u, _ in res.values())
             ready = "준비 완료" if res and n_up == len(res) else ("꺼짐" if n_up == 0 else f"일부만 켜짐 {n_up}/{len(res)}")
+            if srv.get("종류") in DB.SERVER_KINDS[:2] and res.get("EAI·조회", (False,))[0]:
+                if time.time() - getattr(self, "_ver_t", 0) > 15 or getattr(self, "_ver_srv", None) != srv.get("이름"):
+                    self._ver_t, self._ver_srv = time.time(), srv.get("이름")
+                    v = self._server_version(srv)
+                    self.ui(lambda v=v: self.st.set("server_ver", v))
             others = {}                              # 인터페이스별 '대상 서버' (거래 포트만 점검)
             for name, o in dict(getattr(self, "_if_srv_snapshot", {}) or {}).items():
                 s2 = o.get("srv")
@@ -1581,15 +1597,126 @@ class App(tk.Tk):
         else:
             messagebox.showinfo("외부 서버", "외부 서버는 이 프로그램에서 켜지 않습니다. 서버 담당자에게 기동을 요청하세요.")
 
+    def _jar_candidates(self):
+        """받아 둔 sample-fep-server.jar 후보 (공유 폴더 위치, 툴 폴더, 다운로드 폴더)."""
+        out = []
+        for d in (ROOT.parent, ROOT, Path.home() / "Downloads", Path.home() / "다운로드"):
+            f = d / "sample-fep-server.jar"
+            try:
+                if f.exists() and f.resolve() != JAR.resolve():
+                    out.append(f)
+            except OSError:
+                pass
+        return out
+
     def _find_jar(self):
-        if JAR.exists():
-            return True
-        alt = ROOT.parent / "sample-fep-server.jar"
-        if alt.exists():
-            JAR.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(alt, JAR)
-            return True
-        return False
+        """sample-server/target 의 jar가 없거나, 받아 둔 jar가 더 새것이면 그것으로 바꾼다."""
+        cands = self._jar_candidates()
+        newest = max(cands, key=lambda f: f.stat().st_mtime, default=None)
+        if newest and (not JAR.exists() or newest.stat().st_mtime > JAR.stat().st_mtime + 1):
+            try:
+                JAR.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(newest, JAR)
+                self.log("GUI", f"새 jar로 바꿈: {newest} → {JAR}")
+            except OSError as e:
+                self.log("GUI", f"jar 복사 실패 (서버가 켜져 있어 파일이 잠겼을 수 있음): {e}")
+        src = SERVER_DIR / "src"
+        if JAR.exists() and src.exists():
+            try:
+                newest_src = max((f.stat().st_mtime for f in src.rglob("*.java")), default=0)
+                if newest_src > JAR.stat().st_mtime + 60 and not (newest and newest.stat().st_mtime >= newest_src):
+                    self.log("GUI", "참고: 샘플 서버 소스가 jar보다 새것입니다. 공유 폴더의 새 sample-fep-server.jar를 받거나 고급 모드 'jar 빌드'를 누르세요")
+            except OSError:
+                pass
+        return JAR.exists()
+
+    def _server_version(self, srv):
+        """샘플 서버 /server-info 버전. 없으면 'old' (예전 jar), 연결 안 되면 None."""
+        import urllib.request
+        import urllib.error
+        port = srv.get("HTTP 포트")
+        if not port:
+            return None
+        try:
+            with urllib.request.urlopen(f"http://{srv.get('호스트') or '127.0.0.1'}:{port}/server-info", timeout=1.5) as r:
+                v = json.loads(r.read().decode("utf-8")).get("version", "")
+                return v if v >= SAMPLE_MIN_VERSION else f"old {v}"
+        except urllib.error.HTTPError:
+            return "old (버전 정보 없음)"
+        except Exception:
+            return None
+
+    def restart_server(self):
+        srv = self.st.get("server") or {}
+        kind = srv.get("종류")
+        if kind not in DB.SERVER_KINDS[:2]:
+            messagebox.showinfo("다시 켜기", "샘플 서버(내 PC·도커)만 이 버튼으로 다시 켭니다.")
+            return
+        self.toggle_console(True)
+        self.bg(self._restart_work, dict(srv))
+
+    def _restart_work(self, srv):
+        host = str(srv.get("호스트") or "127.0.0.1")
+        if srv.get("종류") == DB.SERVER_KINDS[1]:                 # 도커: 새 jar로 이미지 다시 만들고 컨테이너 새로
+            self._find_jar()
+            self.log("GUI", "도커: 새 jar로 이미지를 다시 만들고 컨테이너를 새로 띄웁니다 (1~2분)")
+            self.ui(lambda: self.run_cmd("docker", ["docker", "compose", "up", "-d", "--build", "--force-recreate"], SERVER_DIR))
+            return
+        for name, p in list(self.servers_running.items()):     # 이 프로그램이 켠 서버
+            if p.alive():
+                p.stop()
+        for col in ("관리 포트", "기관 관리 포트"):              # 다른 창에서 켠 서버: 관리 명령으로 끄기
+            port = srv.get(col)
+            if port and port_open(host, port):
+                try:
+                    self.log("GUI", f"관리 포트 {port}: {admin_send(host, port, 'SHUTDOWN', 2)}")
+                except OSError as e:
+                    self.log("GUI", f"관리 포트 {port}: {e}")
+        time.sleep(2)
+        busy = [srv.get(c) for c in ("FEP 포트", "HTTP 포트", "기관 포트") if srv.get(c) and port_open(host, srv.get(c))]
+        if busy:                                                # 예전 jar는 SHUTDOWN을 모름 → 포트를 쓰는 프로그램 종료
+            self._kill_ports(busy)
+            time.sleep(2)
+        busy = [p for p in busy if port_open(host, p)]
+        if busy:
+            self.log("GUI", f"포트 {busy}가 아직 열려 있습니다. 예전 서버 창(검은 창)을 닫거나 작업 관리자에서 java를 끝낸 뒤 [▶ 켜기]를 누르세요")
+            return
+        self._find_jar()
+        self._start_local()
+        time.sleep(1)
+        v = self._server_version(srv)
+        self.log("GUI", f"샘플 서버 버전: {v or '확인 안 됨'}")
+        self.ui(lambda: self.st.set("server_ver", v))
+
+    def _kill_ports(self, ports):
+        """그 포트를 듣고 있는 프로그램(예전 샘플 서버 java)을 끝낸다."""
+        import subprocess
+        pids = set()
+        try:
+            if WIN:
+                out = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True, timeout=10).stdout
+                for line in out.splitlines():
+                    parts = line.split()
+                    if len(parts) >= 5 and "LISTEN" in parts[3].upper() and any(parts[1].endswith(f":{p}") for p in ports):
+                        pids.add(parts[4])
+            else:
+                for p in ports:
+                    out = subprocess.run(["lsof", "-t", f"-iTCP:{p}", "-sTCP:LISTEN"], capture_output=True, text=True, timeout=10).stdout
+                    pids.update(x for x in out.split() if x.isdigit())
+        except (OSError, subprocess.SubprocessError) as e:
+            self.log("GUI", f"포트를 쓰는 프로그램 찾기 실패: {e}")
+            return
+        for pid in pids:
+            if pid in ("0", str(os.getpid())):
+                continue
+            self.log("GUI", f"예전 서버 종료: PID {pid}")
+            try:
+                if WIN:
+                    subprocess.run(["taskkill", "/PID", pid, "/F"], capture_output=True, timeout=10)
+                else:
+                    os.kill(int(pid), 15)
+            except (OSError, subprocess.SubprocessError) as e:
+                self.log("GUI", f"PID {pid} 종료 실패: {e}")
 
     def _start_local(self):
         if not self._find_jar():
@@ -2170,6 +2297,14 @@ class App(tk.Tk):
                 verdict, color = f"✖ 응답 없음 ({res.detail})", COLORS["bad"]
             elif res.status == "PARSE_ERROR":
                 verdict, color = f"✖ 응답은 왔지만 {MF.label(self.cur['res_fmt'])} 형식으로 읽지 못함 (응답 형식 설정 확인)", COLORS["bad"]
+            elif res.status.startswith("HTTP_"):          # 서버는 답했지만 HTTP 오류 상태 (연결은 정상)
+                n = res.status[5:]
+                verdict, color = f"■ HTTP 오류 응답 {n} – {HTTP_HINT.get(n, 'HTTP 오류')}", COLORS["warn"]
+                old = self.st.get("server_ver")
+                if n == "404" and old and old.startswith("old"):
+                    verdict += "  · 샘플 서버가 예전 버전입니다: 🖥 서버 화면의 [🔄 새 버전으로 다시 켜기]"
+                    color = COLORS["bad"]
+                lines.insert(1, (f"서버에 연결은 됐고, 서버가 HTTP {n} 로 답했습니다. 내용: {res.detail}\n", None))
             else:
                 verdict, color = f"✖ 연결 오류 – 서버에 연결하지 못했거나 연결이 끊김 ({res.detail})", COLORS["bad"]
             if malformed and res.status != "BUILD_ERROR":

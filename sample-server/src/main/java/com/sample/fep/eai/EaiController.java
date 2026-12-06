@@ -71,6 +71,16 @@ public class EaiController {
         this.multi = new MultiRecord(props.getEncoding());
     }
 
+    /** 샘플 서버 버전. 테스트 툴이 예전 jar로 떠 있는지 확인한다 (기능이 늘 때마다 올림) */
+    public static final String VERSION = "2026.12.06.5";
+
+    @GetMapping("/server-info")
+    public Map<String, Object> serverInfo() {
+        return Map.of("name", "sample-fep-server", "version", VERSION,
+                "features", List.of("json", "xml", "fixed", "multi-record", "rest-api", "http-get", "shutdown"),
+                "routes", ROUTES.keySet().stream().sorted().toList());
+    }
+
     /** REST 형태 주소 → (허용 방식, 인터페이스 ID). 툴의 인터페이스 목록 '엔드포인트'·'HTTP 메서드' 연습용 */
     static final Map<String, String[]> ROUTES = Map.of(
             "/api/members", new String[]{"GET", "IF-EAI-001"},               // 회원 정보 조회

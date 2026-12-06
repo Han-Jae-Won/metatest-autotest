@@ -14,14 +14,14 @@ if errorlevel 1 (
   goto fail
 )
 
-echo [2/4] 서버 jar 확인
-if exist "sample-server\target\sample-fep-server.jar" goto jar_ok
-if exist "..\sample-fep-server.jar" (
-  if not exist "sample-server\target" mkdir "sample-server\target"
-  copy /y "..\sample-fep-server.jar" "sample-server\target\sample-fep-server.jar" >nul
-  echo   공유 폴더의 sample-fep-server.jar 를 복사했습니다
-  goto jar_ok
+echo [2/4] 서버 jar 확인 (받아 둔 jar가 더 새것이면 바꿈)
+if not exist "sample-server\target" mkdir "sample-server\target"
+for %%J in ("..\sample-fep-server.jar" "sample-fep-server.jar" "%USERPROFILE%\Downloads\sample-fep-server.jar") do (
+  if exist "%%~J" (
+    xcopy /D /Y /Q "%%~J" "sample-server\target\" >nul && echo   확인: %%~J
+  )
 )
+if exist "sample-server\target\sample-fep-server.jar" goto jar_ok
 where mvn >nul 2>&1
 if errorlevel 1 (
   echo   sample-server\target\sample-fep-server.jar 가 없습니다.
@@ -41,7 +41,7 @@ if not "%RC%"=="0" (
 
 echo [3/4] 컨테이너 기동 (docker compose up -d --build)
 pushd sample-server
-docker compose up -d --build
+docker compose up -d --build --force-recreate
 set RC=%errorlevel%
 popd
 if not "%RC%"=="0" (
@@ -67,6 +67,9 @@ goto wait
 echo.
 echo   준비 완료: FEP 9100 / 관리 9101 / EAI 9102, 가상 기관 9200 / 관리 9201
 echo   로그 파일: sample-server\logs
+echo   서버 버전 (2026.12.06.5 이상이어야 /api/... 주소가 됨):
+curl -s http://127.0.0.1:9102/server-info
+echo.
 echo   중지: docker_stop.bat
 echo.
 pushd sample-server
