@@ -42,6 +42,84 @@ for _k in ("FEP", "EAI"):
     DEFAULT_TEMPLATES[f"{_k}·배치"] = _BATCH
 
 
+def _sample_row(fields):
+    """반복 행 하나: 항목의 example·default 값으로."""
+    row = {}
+    for f in fields:
+        if str(f.get("type", "AN")).upper() == "LIST":
+            continue
+        v = f.get("example", f.get("default"))
+        if v is None:
+            v = "1" if str(f.get("type", "AN")).upper() == "N" else "TEST"
+        row[f["name"]] = str(v)
+    return row
+
+
+def multi_templates(cfg, if_id, req_struct, res_struct):
+    """요청·응답 구조(다건·조합)용 경계 케이스. 레이아웃의 반복 항목(type: LIST) 정의를 쓴다."""
+    from .config import interface_conf
+    from . import layout as L
+    out = []
+    try:
+        conf = interface_conf(cfg, if_id)
+        lay = cfg.get("layouts", {}).get(conf.get("request_layout")) or []
+    except Exception:
+        lay = []
+    lst = next((f for f in lay if L.is_list(f)), None)
+    if req_struct in ("다건", "조합"):
+        if lst is None:
+            out.append({"유형": "정상", "내용": "[요청 다건] 여러 행 송신 (레이아웃에 반복 항목 정의 필요)", "기대": "모든 행 처리"})
+        else:
+            name, mx = lst["name"], int(lst.get("max", 0) or 0)
+            row = _sample_row(lst.get("fields") or [])
+
+            def rows(n):
+                return [dict(row) for _ in range(n)]
+            out += [
+                {"유형": "정상", "내용": "[요청 다건] 여러 행(2건) 송신", "기대": "모든 행 처리", "요청": {name: rows(2)}, "코드": "00"},
+                {"유형": "경계값", "내용": "[요청 다건] 1건만", "기대": "정상 처리", "요청": {name: rows(1)}, "코드": "00"},
+                {"유형": "경계값", "내용": "[요청 다건] 0건", "기대": "자료 없음 오류 또는 정상(빈 처리)", "요청": {name: []}, "코드": "!TIMEOUT"},
+            ]
+            if mx:
+                out += [
+                    {"유형": "경계값", "내용": f"[요청 다건] 최대 {mx}건", "기대": "정상 처리 (가장 긴 전문)", "요청": {name: rows(mx)}, "코드": "00"},
+                    {"유형": "오류", "내용": f"[요청 다건] 최대 초과 {mx + 1}건", "기대": "건수 초과 또는 포맷 오류로 거절",
+                     "요청": {name: rows(mx + 1), "_mode": "loose"}, "코드": "!00"},
+                ]
+            if lst.get("count_field"):
+                out.append({"유형": "오류", "내용": "[요청 다건] 건수 항목과 실제 행 수 불일치", "기대": "포맷 오류로 거절",
+                            "요청": {name: rows(2), "_mode": "count_mismatch"}, "코드": "!00"})
+    if res_struct in ("다건", "조합"):
+        out += [
+            {"유형": "정상", "내용": "[응답 다건] 여러 건 응답을 건수 항목대로 읽음", "기대": "건수 항목 = 실제 행 수, 행 값 잘림 없음",
+             "요청": {}, "코드": "00"},
+            {"유형": "경계값", "내용": "[응답 다건] 결과 0건 응답 (조회 조건을 결과 없게)", "기대": "0건을 오류 없이 처리"},
+            {"유형": "경계값", "내용": "[응답 다건] 최대 건수 응답 (가장 긴 응답)", "기대": "모든 행 수신, 잘림 없음"},
+        ]
+    return out
+
+
+def base_values(cfg, if_id):
+    """레이아웃의 예시값(example)으로 채운 기본 요청 (반복 항목은 1행). 공통·응답 항목은 뺀다."""
+    from .config import interface_conf
+    from . import layout as L
+    try:
+        lay = cfg.get("layouts", {}).get(interface_conf(cfg, if_id).get("request_layout")) or []
+    except Exception:
+        return {}
+    pf = cfg.get("protocol_fields", {})
+    skip = {pf.get(k) for k in ("txn_id_field", "if_id_field", "msg_type_field", "code_field")}
+    out = {}
+    for f in lay:
+        if f["name"] in skip or f.get("response"):
+            continue
+        if L.is_list(f):
+            out[f["name"]] = [_sample_row(f.get("fields") or [])]
+        elif f.get("example") not in (None, ""):
+            out[f["name"]] = str(f["example"])
+    return out
+
+
 def _mode_key(mode):
     m = str(mode or "")
     if "배치" in m or "파일" in m:
@@ -70,8 +148,14 @@ def run(cfg, book, log=print):
         tps = templates.get(f"{kind}·{mk}") if mk else None
         if tps is None:
             tps = templates.get(kind, [])
+        rq, rs = str(ifs.get(r, "요청 구조", "") or ""), str(ifs.get(r, "응답 구조", "") or "")
+        if rq in ("다건", "조합") or rs in ("다건", "조합"):
+            tps = list(tps) + multi_templates(cfg, if_id, rq, rs)
+        base = base_values(cfg, if_id)
         for i, tp in enumerate(tps, 1):
             req = json.loads(json.dumps(tp["요청"]).replace("{IF_ID}", if_id)) if tp.get("요청") is not None else None
+            if req is not None:
+                req = {**{k: v for k, v in base.items() if k not in req}, **req}
             row = {"TC ID": f"TC-{if_id}-{i:02d}", "테스트 단계": "연계", "구분": kind, "인터페이스 ID": if_id,
                    "대상(기관·시스템)": target, "시나리오 유형": tp["유형"], "테스트 내용": tp["내용"],
                    "기대 결과": tp["기대"], "수행 결과": "미수행",

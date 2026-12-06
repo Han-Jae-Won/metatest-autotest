@@ -7,6 +7,9 @@
   _mode     normal(기본) | duplicate(같은 전문 2회) | retransmit(재전송) | cancel(원거래 후 취소) | malformed(포맷 오류)
   _retries  retransmit 모드의 재전송 횟수 (기본 1)
   _max_ms   응답시간 상한(ms). 넘으면 실패
+  _resp_count  응답 반복 항목(다건)의 기대 건수. 다르면 실패. 예) 3, 0
+  loose (_mode)  레이아웃 검사(최대 건수·자리수)를 하지 않고 그대로 보냄 (최대 초과 테스트)
+  count_mismatch (_mode)  요청 다건의 건수 항목을 실제 행 수 + 1로 일부러 틀리게 보냄 (포맷 오류 기대)
   burst     같은 거래 _count건(기본 20)을 동시에 발사. 기대 응답코드 BURST_OK (이중 처리 없음)
 """
 import asyncio
@@ -36,7 +39,21 @@ async def run_case(cfg, if_id, data, log):
     fields = fill_fields(cfg, if_id, data)
     trail = []
     try:
-        if mode == "malformed":
+        if mode == "loose":                      # 최대 건수 초과 등 레이아웃 검사를 하지 않고 그대로 보냄
+            from . import msgformat as MF
+            body = MF.encode(fields, client.req_fmt, client.req_layout, client.enc, client.root, strict=False)
+            res = await client.send(fields, raw_body=body)
+        elif mode == "count_mismatch":
+            from . import layout as L
+            from . import msgformat as MF
+            f2 = L.fill_counts(client.req_layout, fields)
+            for fd in client.req_layout:
+                if L.is_list(fd) and fd.get("count_field"):
+                    f2[fd["count_field"]] = str(len(f2.get(fd["name"]) or []) + int(data.get("_count_diff", 1)))
+                    break
+            body = MF.encode(f2, client.req_fmt, client.req_layout, client.enc, client.root, strict=False)
+            res = await client.send(f2, raw_body=body)
+        elif mode == "malformed":
             from . import msgformat as MF
             body = MF.encode(fields, client.req_fmt, client.req_layout, client.enc, client.root, strict=False)
             res = await client.send(fields, raw_body=body[:-int(data.get("_cut", 5))])
@@ -100,6 +117,14 @@ def run(cfg, book, only_pending=False, case_filter=None, log=print):
         if ok and data.get("_max_ms") and res.elapsed_ms > float(data["_max_ms"]):
             ok = False
         actual = f"응답코드 {code}, {res.elapsed_ms:.0f}ms"
+        lists = {k: v for k, v in res.fields.items() if isinstance(v, list)}
+        if lists:
+            actual += ", 응답 " + ", ".join(f"{k} {len(v)}건" for k, v in lists.items())
+        if "_resp_count" in data and res.status == "OK":
+            got = len(next(iter(lists.values()))) if lists else 0
+            if got != int(data["_resp_count"]):
+                ok = False
+                actual += f" (기대 {data['_resp_count']}건)"
         if len(trail) > 1 or (trail and data.get("_mode") not in (None, "normal")):
             actual += f" (경과: {' → '.join(trail)} → {code})"
         if res.detail:

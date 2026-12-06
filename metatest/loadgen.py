@@ -18,6 +18,7 @@ from xml.sax.saxutils import escape
 
 from . import excel_io as X
 from .config import interface_conf
+from . import layout as L
 
 
 def _num(v, default):
@@ -137,19 +138,27 @@ def _s(name, val):
     return _p("stringProp", name, val)
 
 
+def _code_pos(layout, code_f):
+    """응답 전문에서 응답코드의 (위치, 길이). 앞에 가변 반복이 있으면 위치를 알 수 없어 고정 부분까지만 센다."""
+    off, ln = 0, 2
+    for fd in layout:
+        if fd["name"] == code_f:
+            return off, int(fd["length"])
+        if L.is_list(fd):
+            off += L.record_length([fd])
+            continue
+        off += int(fd["length"])
+    return off, ln
+
+
 def _tcp_cfg(cfg, itf, burst=False):
     c, pf = itf["conf"], cfg.get("protocol_fields", {})
     req = cfg["layouts"][c["request_layout"]]
     res = cfg["layouts"][c.get("response_layout", c["request_layout"])]
-    off, code_len = 0, 2
-    for fd in res:
-        if fd["name"] == pf.get("code_field", "resp_code"):
-            code_len = int(fd["length"])
-            break
-        off += int(fd["length"])
+    off, code_len = _code_pos(res, pf.get("code_field", "resp_code"))
     return {"if_id": itf["id"], "host": c["host"], "port": int(c["port"]), "encoding": c.get("encoding", "euc-kr"),
             "length_header": int(c.get("length_header", 4)), "timeout_ms": int(float(c.get("timeout_sec", 5)) * 1000),
-            "layout": req, "resp_length": sum(int(f["length"]) for f in res), "code_offset": off, "code_length": code_len,
+            "layout": req, "resp_length": L.total_length(res), "code_offset": off, "code_length": code_len,
             "fields": {k: v for k, v in itf["data"].items()}, "txn_id_field": pf.get("txn_id_field", "txn_id"),
             "txn_id_length": int(pf.get("txn_id_length", 20)), "if_id_field": pf.get("if_id_field"),
             "msg_type_field": pf.get("msg_type_field"), "msg_type": pf.get("default_msg_type", "0200"),
@@ -176,7 +185,7 @@ def _sampler(cfg, itf, burst=False):
     pf = cfg.get("protocol_fields", {})
     req_fmt, res_fmt = MF.norm(c.get("request_format"), "json"), MF.norm(c.get("response_format"), "json")
     enc, root = c.get("encoding", "euc-kr"), c.get("xml_root", "message")
-    body = {k: str(v) for k, v in itf["data"].items()}
+    body = {k: (v if isinstance(v, list) else str(v)) for k, v in itf["data"].items()}
     tid = pf.get("txn_id_field", "txn_id")
     tid_expr = "${__P(BURST_TXN)}" if burst else "${__time(yyyyMMddHHmmssSSS)}${__Random(100,999)}"
     ph = "T" * int(pf.get("txn_id_length", 20))          # 자리 표시 → JMeter 함수로 바꿈
@@ -197,13 +206,7 @@ def _sampler(cfg, itf, burst=False):
         read_code = f"def code = new groovy.xml.XmlSlurper().parseText(prev.getResponseDataAsString())['{code_f}'].text().trim()\n"
     elif res_fmt == "fixed":
         res_lay = cfg["layouts"][c.get("response_layout", c["request_layout"])]
-        off = 0
-        ln = 2
-        for fd in res_lay:
-            if fd["name"] == code_f:
-                ln = int(fd["length"])
-                break
-            off += int(fd["length"])
+        off, ln = _code_pos(res_lay, code_f)
         read_code = f"def b = prev.getResponseData()\ndef code = b.length >= {off + ln} ? new String(b, {off}, {ln}, '{enc}').trim() : 'SHORT'\n"
     else:
         read_code = (f"def j = new groovy.json.JsonSlurper().parseText(prev.getResponseDataAsString())\n"
@@ -403,6 +406,10 @@ def k6_script(cfg, itfs, crit):
 
 def export(cfg, book, out_dir, what=("jmeter", "k6"), burst_if=None, burst_n=30, modes=("동기",), log=print):
     itfs, crit = collect(cfg, book, modes)
+    skip = [i for i in itfs if i["conf"].get("protocol", "tcp") == "tcp" and L.has_list(cfg["layouts"].get(i["conf"].get("request_layout")) or [])]
+    if skip:
+        log(f"  TCP 다건 요청 인터페이스 {len(skip)}개는 부하 스크립트에서 뺐습니다 (도구의 performance로 수행): " + ", ".join(i["id"] for i in skip))
+        itfs = [i for i in itfs if i not in skip]
     if not itfs:
         raise SystemExit("인터페이스목록에 대상(동기) 인터페이스가 없습니다")
     os.makedirs(out_dir, exist_ok=True)

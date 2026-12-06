@@ -52,6 +52,7 @@ public class EaiController {
     private final AppProperties props;
     private final Layout eaiLayout;
     private final ObjectMapper json = new ObjectMapper();
+    private final MultiRecord multi;
 
     public EaiController(TransactionService service, InternalBackend backend, LedgerRepository ledger,
                          ControlState control, MessageLog msgLog, AppProperties props) {
@@ -62,6 +63,7 @@ public class EaiController {
         this.msgLog = msgLog;
         this.props = props;
         this.eaiLayout = props.getEai().getLayout().isEmpty() ? null : new Layout(props.getEai().getLayout(), props.getEncoding());
+        this.multi = new MultiRecord(props.getEncoding());
     }
 
     @PostMapping("/if/{ifId}")
@@ -70,6 +72,9 @@ public class EaiController {
                                        @RequestHeader(value = "Accept", required = false) String accept) {
         String reqFmt = requestFormat(contentType, body);
         String resFmt = responseFormat(accept, reqFmt);
+        if (MultiRecord.handles(ifId)) {
+            return multiCall(ifId, body == null ? new byte[0] : body, reqFmt, resFmt);
+        }
         Map<String, String> req;
         try {
             req = parse(body == null ? new byte[0] : body, reqFmt, contentType);
@@ -87,6 +92,32 @@ public class EaiController {
         ControlState.sleep(control.delayMs());
         msgLog.json("EAI-OUT", txn, res);
         return render(res, resFmt);
+    }
+
+    /** 다건·조합 연습 인터페이스 (IF-EAI-007 거래내역 조회, IF-EAI-008 가맹점 일괄 등록) */
+    private ResponseEntity<byte[]> multiCall(String ifId, byte[] body, String reqFmt, String resFmt) {
+        Map<String, Object> req = new LinkedHashMap<>();
+        String err = null;
+        try {
+            req = multi.parse(body, reqFmt, MultiRecord.requestLayout(ifId));
+        } catch (Exception e) {
+            err = reqFmt + " " + e.getMessage();
+        }
+        String txn = String.valueOf(req.getOrDefault("txn_id", ""));
+        msgLog.note("EAI-IN", txn, ifId + " " + req);
+        ControlState.sleep(control.delayMs());
+        Map<String, Object> res = multi.handle(ifId, req, err);
+        msgLog.note("EAI-OUT", txn, ifId + " " + res);
+        try {
+            MediaType mt = switch (resFmt) {
+                case "xml" -> MediaType.APPLICATION_XML;
+                case "fixed" -> new MediaType("text", "plain", Charset.forName(props.getEncoding()));
+                default -> MediaType.APPLICATION_JSON;
+            };
+            return ResponseEntity.ok().contentType(mt).body(multi.render(res, resFmt, MultiRecord.responseLayout(ifId)));
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     private static String requestFormat(String ct, byte[] body) {

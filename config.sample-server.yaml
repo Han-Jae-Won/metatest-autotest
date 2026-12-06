@@ -49,6 +49,62 @@ layouts:
     - {name: resp_code, length: 2,  type: AN, label: 응답코드, response: true}
     - {name: resp_msg,  length: 40, type: AN, label: 응답메시지, response: true}
 
+  # 다건·조합 연습 (샘플 서버 IF-EAI-007·008). type: LIST = 반복 항목, count_field = 건수 항목, max = 최대 건수
+  eai_txn_inq_req:          # 거래내역 조회 요청 (단건)
+    - {name: msg_type,  length: 4,  type: N,  label: 거래구분, keep_zeros: true}
+    - {name: txn_id,    length: 20, type: AN, label: 거래고유번호}
+    - {name: if_id,     length: 12, type: AN, label: 인터페이스ID}
+    - {name: member_no, length: 10, type: N,  label: 회원번호, example: "1000012345", desc: "0000000000 = 회원 없음(13)"}
+    - {name: from_date, length: 8,  type: N,  label: 조회 시작일, example: "20261101"}
+    - {name: to_date,   length: 8,  type: N,  label: 조회 종료일, example: "20261201"}
+    - {name: req_cnt,   length: 3,  type: N,  label: 조회 건수, example: "3", desc: "샘플 서버 연습용: 돌려받을 건수 (0 = 결과 없음, 21 이상 = 14 건수 초과)"}
+    - {name: test_flag, length: 2,  type: AN, label: 테스트플래그, values: ["", "E1", "TO", "DL"]}
+  eai_txn_inq_res:          # 거래내역 조회 응답 (조합: 회원·합계 + 거래내역 반복)
+    - {name: msg_type,  length: 4,  type: N,  label: 거래구분, keep_zeros: true}
+    - {name: txn_id,    length: 20, type: AN, label: 거래고유번호}
+    - {name: if_id,     length: 12, type: AN, label: 인터페이스ID}
+    - {name: resp_code, length: 2,  type: AN, label: 응답코드, response: true}
+    - {name: resp_msg,  length: 40, type: AN, label: 응답메시지, response: true}
+    - {name: member_no, length: 10, type: N,  label: 회원번호}
+    - {name: total_amt, length: 15, type: N,  label: 합계 금액}
+    - {name: rec_cnt,   length: 3,  type: N,  label: 건수}
+    - name: records
+      type: LIST
+      label: 거래내역
+      count_field: rec_cnt
+      max: 20
+      item_tag: rec
+      fields:
+        - {name: seq,      length: 3,  type: N,  label: 순번}
+        - {name: txn_date, length: 8,  type: N,  label: 거래일}
+        - {name: merchant, length: 20, type: AN, label: 가맹점}
+        - {name: amount,   length: 12, type: N,  label: 금액}
+  eai_mch_reg_req:          # 가맹점 일괄 등록 요청 (다건: 건수 + 가맹점 반복)
+    - {name: msg_type,  length: 4,  type: N,  label: 거래구분, keep_zeros: true}
+    - {name: txn_id,    length: 20, type: AN, label: 거래고유번호}
+    - {name: if_id,     length: 12, type: AN, label: 인터페이스ID}
+    - {name: test_flag, length: 2,  type: AN, label: 테스트플래그, values: ["", "E1", "TO", "DL"]}
+    - {name: item_cnt,  length: 3,  type: N,  label: 건수, desc: "비우면 행 수로 자동"}
+    - name: items
+      type: LIST
+      label: 가맹점 목록
+      count_field: item_cnt
+      max: 20
+      item_tag: merchant
+      fields:
+        - {name: merchant_no,   length: 10, type: N,  label: 가맹점번호, example: "7000000001"}
+        - {name: merchant_name, length: 20, type: AN, label: 가맹점명, example: "카페 역삼"}
+        - {name: fee_rate,      length: 4,  type: N,  label: 수수료율, example: "150", desc: "0.01% 단위 (150 = 1.5%), 0~1000"}
+  eai_mch_reg_res:          # 가맹점 일괄 등록 응답 (단건)
+    - {name: msg_type,  length: 4,  type: N,  label: 거래구분, keep_zeros: true}
+    - {name: txn_id,    length: 20, type: AN, label: 거래고유번호}
+    - {name: if_id,     length: 12, type: AN, label: 인터페이스ID}
+    - {name: resp_code, length: 2,  type: AN, label: 응답코드, response: true}
+    - {name: resp_msg,  length: 40, type: AN, label: 응답메시지, response: true}
+    - {name: item_cnt,  length: 3,  type: N,  label: 받은 건수}
+    - {name: ok_cnt,    length: 3,  type: N,  label: 성공 건수}
+    - {name: fail_cnt,  length: 3,  type: N,  label: 실패 건수}
+
 # 인터페이스별 접속 정보. 시트의 '인터페이스 ID'로 찾고, 없으면 default를 쓴다.
 interfaces:
   default:
@@ -65,6 +121,16 @@ interfaces:
     # request_format: json     # json | xml | fixed(전문). 인터페이스 목록의 '요청 형식'·'응답 형식'이 있으면 그것이 우선
     # response_format: json
     # xml_root: message
+  IF-EAI-007:               # 거래내역 조회: 요청 단건 → 응답 조합 (다건 응답)
+    protocol: http
+    url: http://127.0.0.1:9102/if/IF-EAI-007
+    request_layout: eai_txn_inq_req
+    response_layout: eai_txn_inq_res
+  IF-EAI-008:               # 가맹점 일괄 등록: 요청 다건 → 응답 단건
+    protocol: http
+    url: http://127.0.0.1:9102/if/IF-EAI-008
+    request_layout: eai_mch_reg_req
+    response_layout: eai_mch_reg_res
   # IF-FEP-001:
   #   protocol: tcp
   #   host: 10.10.1.21

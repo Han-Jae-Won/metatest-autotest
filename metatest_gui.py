@@ -33,6 +33,7 @@ from metatest import helpdocs  # noqa: E402
 from metatest import db as DB  # noqa: E402
 from metatest import datasets as DS  # noqa: E402
 from metatest import msgformat as MF  # noqa: E402
+from metatest import layout as LY  # noqa: E402
 from metatest.gui_common import (COLORS, FRIENDLY, SHEET_HELP, Grid, Proc, RowDialog, State, admin_send,  # noqa: E402
                                  ai_available, chatbot_system, offline_answer, port_open, row_tag, search_help, tip)
 
@@ -927,7 +928,7 @@ class App(tk.Tk):
         if sheet == DB.SHEET_DEFECTS:
             init.update({"상태": "등록", "등록일": dt.date.today().isoformat(), "등급": "보통"})
         if sheet == DB.SHEET_IFS:
-            init.update({"요청 형식": "JSON", "응답 형식": "JSON", "연계 방식": "동기", "확인 상태": "가정"})
+            init.update({"요청 형식": "JSON", "응답 형식": "JSON", "요청 구조": "단건", "응답 구조": "단건", "연계 방식": "동기", "확인 상태": "가정"})
         self._dialog(sheet, None, init, f"{FRIENDLY[sheet]} – 새 줄")
 
     def _next_id(self, sheet):
@@ -1605,16 +1606,29 @@ class App(tk.Tk):
         layout = cfg.get("layouts", {}).get(lname) or []
         req_fmt = MF.norm(conf.get("request_format"), "fixed" if proto == "tcp" else "json")
         res_fmt = MF.norm(conf.get("response_format"), "fixed" if proto == "tcp" else "json")
-        self.cur = {"cfg": cfg, "conf": conf, "layout": layout, "proto": proto, "if_id": if_id, "req_fmt": req_fmt, "res_fmt": res_fmt}
+        res_layout = cfg.get("layouts", {}).get(conf.get("response_layout")) or layout
+        self.cur = {"cfg": cfg, "conf": conf, "layout": layout, "res_layout": res_layout, "proto": proto, "if_id": if_id,
+                    "req_fmt": req_fmt, "res_fmt": res_fmt}
+        self.form_lists = {}
         code_f = pf.get("code_field", "resp_code")
         req = [f for f in layout if not f.get("response") and f["name"] != code_f]
         sample = prefill if prefill is not None else self._case_sample(if_id)
         name = next((r.get("인터페이스명") for r in self.db.rows(DB.SHEET_IFS)[1] if r.get("인터페이스 ID") == if_id), "") or ""
         where = conf.get("url") if proto == "http" else f"{conf.get('host')}:{conf.get('port')}"
-        total = sum(int(f["length"]) for f in layout)
+        common = self._common_fields(pf)
+        st_req, st_res = LY.structure(layout, common), LY.structure(res_layout, common)
+        size = f"{LY.total_length(layout)}바이트" + ("" if LY.is_fixed_size(layout) else "+반복") if layout else ""
+        row_if = next((r for r in self.db.rows(DB.SHEET_IFS)[1] if r.get("인터페이스 ID") == if_id), {})
+        warn = ""
+        for col, actual in (("요청 구조", st_req), ("응답 구조", st_res)):
+            want = row_if.get(col)
+            if want in ("다건", "조합") and actual == "단건":
+                warn += f"  ⚠ 인터페이스 목록은 {col} '{want}'인데 레이아웃에 반복 항목(type: LIST)이 없음"
         self.if_info.configure(text=f"{if_id} {name}  ·  {'HTTP' if proto == 'http' else 'TCP'} → {where}  ·  "
-                                    f"요청 {MF.label(req_fmt)} / 응답 {MF.label(res_fmt)}"
-                                    + (f"  ·  항목 {len(req)}개, 전문 {total}바이트" if layout else ""), fg=COLORS["primary_d"])
+                                    f"요청 {MF.label(req_fmt)}·{st_req} / 응답 {MF.label(res_fmt)}·{st_res}"
+                                    + (f"  ·  항목 {len(req)}개, 전문 {size}" if layout else "") + warn,
+                               fg=COLORS["warn"] if warn else COLORS["primary_d"])
+        counts = {f.get("count_field") for f in layout if LY.is_list(f)}
         adv = self.st.get("mode") == "고급"
         if not req:
             keys = [pf.get("msg_type_field", "msg_type"), pf.get("txn_id_field", "txn_id")] + (list(sample) or ["amount"])
@@ -1626,6 +1640,20 @@ class App(tk.Tk):
         row = 1
         for f in req:
             n = f["name"]
+            if LY.is_list(f):
+                self._list_widget(f, sample.get(n), row, enc)
+                row += 1
+                continue
+            if n in counts:
+                var = tk.StringVar(value="")
+                self.form_vars[n] = var
+                ttk.Label(self.form, text=f.get("label", n), font=(self.fam, 11, "bold")).grid(row=row, column=0, sticky="w", padx=4, pady=2)
+                ttk.Entry(self.form, textvariable=var, width=30).grid(row=row, column=1, sticky="w", padx=4)
+                tk.Label(self.form, text=f"숫자 {f['length']}자리", fg=COLORS["muted"], font=(self.fam, 10)).grid(row=row, column=2, sticky="w", padx=4)
+                ttk.Label(self.form, text="비우면 아래 행 수로 자동 (일부러 틀리게 넣으면 건수 불일치 테스트)", style="Hint.TLabel"
+                          ).grid(row=row, column=3, sticky="w", padx=4)
+                row += 1
+                continue
             if n == pf.get("txn_id_field"):
                 val = "{AUTO}"
             elif n == pf.get("if_id_field"):
@@ -1661,6 +1689,75 @@ class App(tk.Tk):
                       ).grid(row=row, column=0, columnspan=4, sticky="w", pady=(4, 0))
         self.s["single_if"] = if_id
 
+    def _common_fields(self, pf):
+        return {pf.get(k) for k in ("txn_id_field", "if_id_field", "msg_type_field", "code_field")} | {"resp_msg", "test_flag"}
+
+    def _list_widget(self, f, rows, row, enc):
+        """반복 항목(다건): 행 추가·삭제가 되는 작은 표."""
+        subs = [x for x in f.get("fields") or [] if not LY.is_list(x)]
+        mx = int(f.get("max", 0) or 0)
+        box = ttk.LabelFrame(self.form, text=f"↻ {f.get('label', f['name'])} – 반복 행" + (f" (최대 {mx}건)" if mx else ""),
+                             style="Card.TLabelframe")
+        box.grid(row=row, column=0, columnspan=4, sticky="ew", padx=4, pady=4)
+        tbl = ttk.Frame(box)
+        tbl.pack(fill=tk.X)
+        info = {"def": f, "subs": subs, "rows": [], "tbl": tbl, "enc": enc}
+        self.form_lists[f["name"]] = info
+        for j, sf in enumerate(subs):
+            ttk.Label(tbl, text=f"{sf.get('label', sf['name'])} ({'숫자' if sf.get('type', 'AN').upper() == 'N' else '글자'} {sf['length']})",
+                      style="Hint.TLabel").grid(row=0, column=j + 1, sticky="w", padx=2)
+        bar = ttk.Frame(box)
+        bar.pack(fill=tk.X, pady=(4, 0))
+        cnt = ttk.Label(bar, text="", style="Hint.TLabel")
+        info["cnt"] = cnt
+
+        def add(vals=None):
+            if mx and len(info["rows"]) >= mx + 1:
+                messagebox.showinfo("반복 행", f"최대 {mx}건입니다. (최대 초과 테스트용으로 {mx + 1}행까지는 넣을 수 있음)")
+                return
+            r = len(info["rows"]) + 1
+            cells = {"_lbl": ttk.Label(tbl, text=f"{r}")}
+            cells["_lbl"].grid(row=r, column=0, padx=2)
+            for j, sf in enumerate(subs):
+                v = tk.StringVar(value=str((vals or {}).get(sf["name"], sf.get("example", sf.get("default", "")))))
+                e = tk.Entry(tbl, textvariable=v, width=max(6, min(22, int(sf["length"]) + 2)), relief=tk.SOLID, bd=1)
+                e.grid(row=r, column=j + 1, sticky="w", padx=2, pady=1)
+                v.trace_add("write", lambda *_, ee=e, vv=v, ff=sf: self._validate_cell(ff, vv, ee, enc))
+                self._validate_cell(sf, v, e, enc)
+                cells[sf["name"]] = (v, e)
+            info["rows"].append(cells)
+            cnt.configure(text=f"지금 {len(info['rows'])}행")
+
+        def remove():
+            if not info["rows"]:
+                return
+            cells = info["rows"].pop()
+            for k, c in cells.items():
+                (c if k == "_lbl" else c[1]).destroy()
+            cnt.configure(text=f"지금 {len(info['rows'])}행")
+        ttk.Button(bar, text="＋ 행 추가", command=add).pack(side=tk.LEFT)
+        ttk.Button(bar, text="－ 마지막 행 삭제", command=remove).pack(side=tk.LEFT, padx=6)
+        cnt.pack(side=tk.LEFT, padx=8)
+        try:
+            init = LY.rows_of(rows) if rows is not None else [None]
+        except LY.LayoutError:
+            init = [None]
+        for r in init:
+            add(r)
+        cnt.configure(text=f"지금 {len(info['rows'])}행")
+
+    def _validate_cell(self, f, var, entry, enc):
+        v = var.get()
+        bad = False
+        try:
+            bad = len(v.encode(enc)) > int(f["length"])
+        except UnicodeEncodeError:
+            bad = True
+        if f.get("type", "AN").upper() == "N" and v and not v.lstrip("-").isdigit():
+            bad = True
+        entry.configure(bg="#ffcdd2" if bad else "white")
+        return bad
+
     def _validate(self, f, var, lb, base, enc):
         v = var.get()
         if not f.get("length") or v == "{AUTO}":
@@ -1684,6 +1781,19 @@ class App(tk.Tk):
         data = {k: v.get().strip() for k, v in self.form_vars.items()}
         if self.cur["req_fmt"] != "fixed":          # JSON·XML은 빈 항목을 보내지 않음
             data = {k: v for k, v in data.items() if v != ""}
+        list_bad = []
+        for name, info in getattr(self, "form_lists", {}).items():
+            rows = []
+            for i, cells in enumerate(info["rows"], 1):
+                rows.append({k: c[0].get().strip() for k, c in cells.items() if k != "_lbl"})
+                for sf in info["subs"]:
+                    v, e = cells[sf["name"]]
+                    if self._validate_cell(sf, v, e, info["enc"]):
+                        list_bad.append(f"{info['def'].get('label', name)}[{i}].{sf.get('label', sf['name'])}")
+            data[name] = rows
+            mx = int(info["def"].get("max", 0) or 0)
+            if mx and len(rows) > mx:
+                list_bad.append(f"{info['def'].get('label', name)} {len(rows)}행 (최대 {mx}건 초과)")
         if self.v_extra.get().strip():
             try:
                 extra = json.loads(self.v_extra.get())
@@ -1694,7 +1804,7 @@ class App(tk.Tk):
                 messagebox.showerror("추가 항목", f"JSON 형식 오류: {e}")
                 return None
         bad = [f"{f.get('label', f['name'])} ({lb.cget('text').lstrip('⚠ ')})" for f, var, lb in self.form_meta
-               if str(lb.cget("fg")) == COLORS["bad"]]
+               if str(lb.cget("fg")) == COLORS["bad"]] + list_bad
         self.single_malformed = False
         if bad and self.cur["req_fmt"] != "fixed":
             if for_send and not messagebox.askyesno(
@@ -1743,9 +1853,12 @@ class App(tk.Tk):
             raw = frame(body, hl)
             out.append(((f"길이 '{raw[:hl].decode()}' + " if hl else "") + f"본문 {len(body)}바이트\n", None))
             pos = 0
-            for f in layout:
+            for path, f, _ in LY.flatten(layout, LY.fill_counts(layout, fields)):
+                if LY.is_list(f):
+                    out.append((f"    ↻ {f.get('label', f['name'])} 반복 시작\n", None))
+                    continue
                 ln = int(f["length"])
-                out.append((f"{pos:>3}~{pos + ln - 1:<3} {f.get('label', f['name'])} [{body[pos:pos + ln].decode(enc, 'replace')}]\n", None))
+                out.append((f"{pos:>4}~{pos + ln - 1:<4} {path} {f.get('label', '')} [{body[pos:pos + ln].decode(enc, 'replace')}]\n", None))
                 pos += ln
             out.append(("\n", None))
         self._single_show(out)
@@ -1802,12 +1915,28 @@ class App(tk.Tk):
             tid = fields.get(pf.get("txn_id_field", "txn_id"))
             self.last_txn = tid
             code = res.code(code_f)
-            labels = {f["name"]: f.get("label", f["name"]) for f in layout}
+            labels = {}
+            for lay_ in (layout, self.cur.get("res_layout") or []):
+                for path, f, _ in LY.flatten(lay_, {}):
+                    labels.setdefault(f["name"], f.get("label", f["name"]))
+                for f in lay_:
+                    for sf in f.get("fields") or []:
+                        labels.setdefault(sf["name"], sf.get("label", sf["name"]))
             lines = [(f"=== {time.strftime('%H:%M:%S')} {if_id}  거래번호 {tid}" + ("  [형식 오류 테스트: 잘못된 전문을 일부러 보냄]" if malformed else "")
                       + "\n", "h"),
-                     (f"보냄: {json.dumps(fields, ensure_ascii=False)}\n", None),
+                     (f"보냄: {json.dumps(fields, ensure_ascii=False)[:600]}\n", None),
                      (f"결과: {res.status}  {res.elapsed_ms:.0f}ms  {res.detail}\n", None)]
-            lines += [(f"  {labels.get(k, k)} = {v}\n", None) for k, v in res.fields.items()]
+            shown = dict(res.fields)
+            if self.cur["res_fmt"] == "fixed":         # 숫자 칸의 앞 0(채움)은 빼고 보여 줌
+                import copy
+                shown = MF.strip_zeros(self.cur.get("res_layout") or layout, copy.deepcopy(shown))
+            for k, v in shown.items():
+                if isinstance(v, list):
+                    lines.append((f"  ↻ {labels.get(k, k)}: {len(v)}건\n", "h"))
+                    for i, r in enumerate(v, 1):
+                        lines.append((f"    [{i}] " + ", ".join(f"{labels.get(a, a)}={b}" for a, b in r.items()) + "\n", None))
+                else:
+                    lines.append((f"  {labels.get(k, k)} = {v}\n", None))
             lines.append(("\n", None))
             if res.status == "BUILD_ERROR":
                 verdict, color = f"✖ 보내지 않음: 입력값이 전문 형식에 맞지 않음 ({res.detail})", COLORS["bad"]
@@ -1844,6 +1973,12 @@ class App(tk.Tk):
         self.cb_cv_if.pack(side=tk.LEFT, padx=6)
         self.cb_cv_if.bind("<<ComboboxSelected>>", lambda e: self.conv_reload())
         self.cb_cv_if.bind("<Return>", lambda e: self.conv_reload())
+        ttk.Label(top, text="대상").pack(side=tk.LEFT, padx=(8, 0))
+        self.v_cv_side = tk.StringVar(value="요청")
+        sd = ttk.Combobox(top, textvariable=self.v_cv_side, values=["요청", "응답"], state="readonly", width=5)
+        sd.pack(side=tk.LEFT, padx=4)
+        sd.bind("<<ComboboxSelected>>", lambda e: self.conv_reload())
+        tip(sd, "요청 = 보낼 값을 만들 때 / 응답 = 받은 응답(예: 전문)을 읽어 볼 때. 레이아웃이 다르면 이것으로 고릅니다")
         self.cv_info = tk.Label(top, text="", fg=COLORS["primary_d"], font=(self.fam, 10), anchor="w", justify=tk.LEFT)
         self.cv_info.pack(side=tk.LEFT, padx=8, fill=tk.X, expand=True)
 
@@ -1898,8 +2033,13 @@ class App(tk.Tk):
         cfg = self.load_cfg()
         conf = interface_conf(cfg, if_id)
         proto = conf.get("protocol", "tcp").lower()
-        layout = cfg.get("layouts", {}).get(conf.get("request_layout")) or []
+        req_l = cfg.get("layouts", {}).get(conf.get("request_layout")) or []
+        res_l = cfg.get("layouts", {}).get(conf.get("response_layout")) or req_l
+        side = "res" if self.v_cv_side.get() == "응답" else "req"
+        layout = res_l if side == "res" else req_l
         return {"cfg": cfg, "conf": conf, "if_id": if_id, "layout": layout, "enc": conf.get("encoding", "euc-kr"),
+                "req_layout": req_l, "res_layout": res_l, "side": side,
+                "lname": conf.get("response_layout" if side == "res" else "request_layout"),
                 "root": conf.get("xml_root", "message"),
                 "req": MF.norm(conf.get("request_format"), "fixed" if proto == "tcp" else "json"),
                 "res": MF.norm(conf.get("response_format"), "fixed" if proto == "tcp" else "json")}
@@ -1914,9 +2054,11 @@ class App(tk.Tk):
         except Exception as e:
             self.cv_info.configure(text=f"설정을 읽지 못했습니다: {e}", fg=COLORS["bad"])
             return
-        total = sum(int(f["length"]) for f in c["layout"])
-        self.cv_info.configure(text=f"이 인터페이스: 요청 {MF.label(c['req'])} / 응답 {MF.label(c['res'])}  ·  "
-                                    + (f"레이아웃 {c['conf'].get('request_layout')} 항목 {len(c['layout'])}개, 전문 {total}바이트"
+        common = self._common_fields(c["cfg"].get("protocol_fields", {}))
+        size = f"{LY.total_length(c['layout'])}바이트" + ("" if LY.is_fixed_size(c["layout"]) else "+반복")
+        self.cv_info.configure(text=f"이 인터페이스: 요청 {MF.label(c['req'])}·{LY.structure(c['req_layout'], common)} / "
+                                    f"응답 {MF.label(c['res'])}·{LY.structure(c['res_layout'], common)}  ·  "
+                                    + (f"{'요청' if c['side'] == 'req' else '응답'} 레이아웃 {c['lname']} 항목 {len(c['layout'])}개, 전문 {size}"
                                        if c["layout"] else "레이아웃 없음 (전문 변환은 안 됨)"), fg=COLORS["primary_d"])
 
     def conv_template(self):
@@ -1927,8 +2069,18 @@ class App(tk.Tk):
             return
         pf = c["cfg"].get("protocol_fields", {})
         fields = {}
+        from metatest.generate import _sample_row
         for f in c["layout"]:
             n = f["name"]
+            if LY.is_list(f):
+                fields[n] = [_sample_row(f.get("fields") or []) for _ in range(2)]
+                for i, r in enumerate(fields[n], 1):        # 행마다 조금 다르게
+                    for sf in f.get("fields") or []:
+                        if sf.get("type", "AN").upper() == "N" and str(r.get(sf["name"], "")).isdigit() and sf["name"] in ("seq",):
+                            r[sf["name"]] = str(i)
+                continue
+            if n in {x.get("count_field") for x in c["layout"] if LY.is_list(x)}:
+                continue
             if n == pf.get("txn_id_field"):
                 v = "{AUTO}"
             elif n == pf.get("if_id_field"):
@@ -1941,11 +2093,12 @@ class App(tk.Tk):
                 vals = [str(x) for x in (f.get("values") or [])]
                 v = f.get("example", f.get("default", "" if not vals or "" in vals else vals[0]))
             fields[n] = str(v)
-        sample = self._case_sample(c["if_id"])
-        fields.update({k: str(v) for k, v in sample.items() if k in fields})
+        if c["side"] == "req":
+            sample = self._case_sample(c["if_id"])
+            fields.update({k: (v if isinstance(v, list) else str(v)) for k, v in sample.items() if k in fields})
         src = self.v_cv_src.get()
         fmt = {"JSON": "json", "XML": "xml", "전문": "fixed"}.get(src, "json")
-        if fmt != "fixed":
+        if fmt != "fixed" and c["side"] == "req":
             fields = {k: v for k, v in fields.items() if not next((f for f in c["layout"] if f["name"] == k), {}).get("response")}
         if fmt == "fixed" and not c["layout"]:
             messagebox.showinfo("빈 틀", "레이아웃이 없는 인터페이스라 전문 틀은 만들 수 없습니다.")
@@ -1980,7 +2133,8 @@ class App(tk.Tk):
             return
         if dst_l == "케이스 요청 데이터":
             pf = c["cfg"].get("protocol_fields", {})
-            skip = {pf.get("txn_id_field"), pf.get("if_id_field")} | {f["name"] for f in c["layout"] if f.get("response")}
+            skip = {pf.get("txn_id_field"), pf.get("if_id_field")} | {f["name"] for f in c["layout"] if f.get("response")} | \
+                {f.get("count_field") for f in c["layout"] if LY.is_list(f)}
             keep = {k: v for k, v in fields.items() if k not in skip and v != ""}
             if keep.get(pf.get("msg_type_field")) == pf.get("default_msg_type", "0200"):
                 keep.pop(pf.get("msg_type_field"))
@@ -2000,35 +2154,47 @@ class App(tk.Tk):
     def _conv_check(self, fields, c):
         rows, i = [], 0
         names = set()
-        for f in c["layout"]:
+        filled = LY.fill_counts(c["layout"], fields) if c["layout"] else fields
+        ok_states = ("OK", "응답 항목", "없음 (빈 값으로 감)", "전문에는 안 들어감", "자동 (행 수)")
+        for path, f, v in LY.flatten(c["layout"], filled):
             i += 1
-            n = f["name"]
-            names.add(n)
-            v = fields.get(n, "")
+            names.add(path.split("[")[0].split(".")[0])
+            if LY.is_list(f):
+                mx = int(f.get("max", 0) or 0)
+                n = int(str(v).rstrip("행") or 0)
+                st = f"최대 초과 ({n} > {mx})" if mx and n > mx else "OK"
+                rows.append({"_row": i, "항목": "↻ " + f.get("label", f["name"]), "이름": path, "형식": f"반복 (최대 {mx or '-'})",
+                             "값": v, "바이트": "", "점검": st})
+                continue
+            v = "" if v is None else str(v)
             try:
-                bl = len(str(v).encode(c["enc"]))
+                bl = len(v.encode(c["enc"]))
             except UnicodeEncodeError:
                 bl = -1
             typ = f.get("type", "AN").upper()
             st = "응답 항목" if f.get("response") else "OK"
+            counts = {x.get("count_field") for x in c["layout"] if LY.is_list(x)}
             if bl < 0:
                 st = f"{c['enc']}로 못 바꾸는 글자"
             elif bl > int(f["length"]):
                 st = f"자리수 초과 ({bl} > {f['length']})"
-            elif typ == "N" and v and not str(v).lstrip("-").isdigit() and v != "{AUTO}":
+            elif typ == "N" and v and not v.lstrip("-").isdigit() and v != "{AUTO}":
                 st = "숫자 아님"
-            elif n not in fields and not f.get("response"):
+            elif f["name"] in counts and f["name"] not in fields:
+                st = "자동 (행 수)"
+            elif "[" not in path and f["name"] not in fields and not f.get("response"):
                 st = "없음 (빈 값으로 감)"
-            rows.append({"_row": i, "항목": f.get("label", n), "이름": n, "형식": f"{'숫자' if typ == 'N' else '글자'} {f['length']}",
+            rows.append({"_row": i, "항목": f.get("label", f["name"]), "이름": path, "형식": f"{'숫자' if typ == 'N' else '글자'} {f['length']}",
                          "값": v, "바이트": max(bl, 0), "점검": st})
         for k, v in fields.items():
             if k not in names:
                 i += 1
-                rows.append({"_row": i, "항목": "", "이름": k, "형식": "레이아웃에 없음", "값": v, "바이트": "", "점검": "전문에는 안 들어감"})
-        self._cv_bad = sum(1 for r in rows if r["점검"] not in ("OK", "응답 항목", "없음 (빈 값으로 감)", "전문에는 안 들어감"))
+                rows.append({"_row": i, "항목": "", "이름": k, "형식": "레이아웃에 없음", "값": v if not isinstance(v, list) else f"{len(v)}행",
+                             "바이트": "", "점검": "전문에는 안 들어감"})
+        self._cv_bad = sum(1 for r in rows if r["점검"] not in ok_states)
         self.grid_cv.load(["항목", "이름", "형식", "값", "바이트", "점검"], rows,
-                          {"항목": 110, "이름": 110, "형식": 110, "값": 260, "바이트": 60, "점검": 220},
-                          lambda r: "ok" if r["점검"] == "OK" else ("warn" if r["점검"] in ("응답 항목", "없음 (빈 값으로 감)", "전문에는 안 들어감") else "bad"))
+                          {"항목": 120, "이름": 170, "형식": 110, "값": 230, "바이트": 60, "점검": 200},
+                          lambda r: "ok" if r["점검"] == "OK" else ("warn" if r["점검"] in ok_states else "bad"))
         return self._cv_bad
 
     def conv_swap(self):
@@ -2056,7 +2222,8 @@ class App(tk.Tk):
         if not c:
             return
         pf = c["cfg"].get("protocol_fields", {})
-        skip = {pf.get("txn_id_field"), pf.get("if_id_field")} | {f["name"] for f in c["layout"] if f.get("response")}
+        skip = {pf.get("txn_id_field"), pf.get("if_id_field")} | {f["name"] for f in c["layout"] if f.get("response")} | \
+            {f.get("count_field") for f in c["layout"] if LY.is_list(f)}
         data = {k: v for k, v in self.cv_fields.items() if k not in skip and v != ""}
         kind = "EAI" if "EAI" in c["if_id"].upper() else "FEP"
         init = {"TC ID": self._next_id(DB.SHEET_CASES), "테스트 단계": "연계", "구분": kind, "인터페이스 ID": c["if_id"],
