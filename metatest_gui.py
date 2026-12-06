@@ -877,7 +877,8 @@ class App(tk.Tk):
         if f:
             rows = [r for r in rows if any(f in str(v).lower() for k, v in r.items() if k != "_row" and v is not None)]
         widths = {"TC ID": 130, "인터페이스 ID": 110, "테스트 내용": 260, "요청 데이터": 240, "실제 결과": 240, "결함 내용": 300,
-                  "관찰 내용·병목": 300, "관찰 내용": 300, "인터페이스명": 160, "엔드포인트": 170, "HTTP 메서드": 90}
+                  "관찰 내용·병목": 300, "관찰 내용": 300, "인터페이스명": 160, "엔드포인트": 170, "HTTP 메서드": 90,
+                  "부하 방식": 160, "실행 구분": 260}
         tagger = row_tag
         self.data_help.configure(foreground=COLORS["muted"])
         if sheet == DB.SHEET_IFS:                    # 엔드포인트·방식은 연계 방식 옆에 보이게
@@ -886,6 +887,9 @@ class App(tk.Tk):
                 rest = [c for c in cols if c not in mv]
                 k = rest.index("연계 방식") + 1
                 cols = rest[:k] + mv + rest[k:]
+        if sheet == DB.SHEET_PERF:                   # 예전 DB에 새로 붙은 열도 정해진 순서로 (실행 구분은 판정 옆)
+            order = DB.SHEETS[DB.SHEET_PERF][1]
+            cols = [c for c in order if c in cols] + [c for c in cols if c not in order]
         if sheet == DB.SHEET_IFS:                    # HTTP인데 엔드포인트·방식이 빈 줄은 빨갛게
             miss = self._http_missing_ids(rows)
             if miss:

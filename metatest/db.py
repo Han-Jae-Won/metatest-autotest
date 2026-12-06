@@ -26,8 +26,9 @@ SHEETS = {
                             "요청 데이터", "기대 응답코드", "수행 결과", "실제 결과", "결함 ID", "수행자", "수행일"], []),
     SHEET_DEFECTS: ("결함 ID", ["결함 ID", "TC ID", "등급", "상태", "원인 구분", "결함 내용", "재현 절차·로그", "등록자", "등록일",
                                "담당 개발자", "원인·조치 내용", "조치일", "재검증 결과", "재검증일"], []),
-    SHEET_PERF: ("시나리오 ID", ["시나리오 ID", "유형", "대상", "부하 수준 (목표 대비)", "부하 TPS", "지속 시간·방법", "확인 내용", "측정 TPS",
-                               "평균 응답 (ms)", "95% 응답 (ms)", "오류율", "CPU 최대", "판정", "관찰 내용·병목"], ["부하 TPS", "판정"]),
+    SHEET_PERF: ("시나리오 ID", ["시나리오 ID", "유형", "대상", "부하 방식", "부하 수준 (목표 대비)", "부하 TPS", "동시 사용자 수",
+                               "다 채우는 시간 (초)", "1명당 보낼 횟수", "생각 시간 (ms)", "지속 시간·방법", "확인 내용", "측정 TPS",
+                               "평균 응답 (ms)", "95% 응답 (ms)", "오류율", "CPU 최대", "판정", "실행 구분", "관찰 내용·병목"], ["부하 TPS", "판정"]),
     SHEET_DR: ("시나리오 ID", ["시나리오 ID", "장애 유형", "대상", "장애 유발 방법", "장애 중 기대 동작", "복구 후 기대 결과", "장애 시점 거래 수",
                              "상태 확정 건수", "상태 불명 건수", "중복 처리 건수", "유실 건수", "절체·복구 시간 (초)", "대사 기준 (로그·DB)",
                              "대사 결과", "판정", "관찰 내용"], ["판정"]),
@@ -452,6 +453,7 @@ class TestDB:
         return s
 
     def refresh_derived(self):
+        from .performance import is_user_mode
         """엑셀에서는 수식이던 칸(판정·커버리지 등)을 다시 계산한다 (그룹마다 그 그룹의 기준값으로)."""
         c = self.con
         stats = {}
@@ -474,7 +476,8 @@ class TestDB:
             else:
                 verdict = "적합" if all(m is None or lm is None or m <= lm for m, lm in zip(meas[1:], lim)) else "부적합"
             c.execute(f"UPDATE {q(SHEET_PERF)} SET 판정=?, {q('부하 TPS')}=? WHERE _row=?",
-                      (verdict, round(target * level, 1) if level is not None and target else row.get("부하 TPS"), row["_row"]))
+                      (verdict, None if is_user_mode(row.get("부하 방식")) else
+                       (round(target * level, 1) if level is not None and target else row.get("부하 TPS")), row["_row"]))
         for row in self.rows(SHEET_DR)[1]:
             allow = num(self.setting(SHEET_DR, "허용", "시간", group=row.get(GROUP_COL)), 30)
             g_, h, i, j, k, l_ = (num(row.get(x)) for x in ("장애 시점 거래 수", "상태 확정 건수", "상태 불명 건수", "중복 처리 건수",

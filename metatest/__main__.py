@@ -50,7 +50,7 @@ def main(argv=None):
     ap.add_argument("-o", "--out", help="결과를 다른 파일에 저장 (기본: 입력 파일에 덮어쓰고 백업 생성)")
     ap.add_argument("--only", help="수행할 ID만 (쉼표 구분, 예: TC-FEP-001,PT-03)")
     ap.add_argument("--pending", action="store_true", help="2단계: 성공 처리된 케이스는 건너뜀")
-    ap.add_argument("--scale", type=float, default=1.0, help="3단계: 지속 시간 배율 (예: 0.01 = 1%로 줄여 시험 실행)")
+    ap.add_argument("--scale", type=float, default=1.0, help="3단계: 지속 시간 배율 (예: 0.01 = 1%%로 줄여 시험 실행)")
     ap.add_argument("--results-dir", default="results")
     ap.add_argument("--excel-com", action="store_true", help="DRM 파일: Windows의 Excel로 직접 열어 처리 (pywin32 필요)")
     ap.add_argument("--csv-dir", help="export-csv/import-csv: CSV 폴더")

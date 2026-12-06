@@ -107,7 +107,7 @@ def run(cfg, book, what=("perf", "dr"), log=print):
         for cond, kind, target, level, dur, check in PERF_TEMPLATES:
             if cond not in kinds or kind in have:
                 continue
-            row = {"시나리오 ID": f"PT-{n:02d}", "유형": kind, "대상": target, "부하 수준 (목표 대비)": level,
+            row = {"시나리오 ID": f"PT-{n:02d}", "유형": kind, "대상": target, "부하 방식": "초당 건수(TPS)", "부하 수준 (목표 대비)": level,
                    "지속 시간·방법": dur, "확인 내용": check, "판정": "미측정"}
             for k, v in row.items():
                 if t.has(k):

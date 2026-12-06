@@ -14,6 +14,7 @@ k6 (HTTP 인터페이스만. k6 기본 기능은 TCP 소켓을 못 다룸 → TC
 """
 import json
 import os
+import re
 from xml.sax.saxutils import escape
 
 from . import excel_io as X
@@ -289,6 +290,60 @@ def jmeter_load(cfg, itfs, crit):
     return _plan(f"메타시스템 인터페이스 혼합 부하 ({len(itfs)}개, 목표 {tps}TPS)", body)
 
 
+def perf_scenarios(book):
+    """성능테스트 시트의 각 시나리오를 JMeter 설정값으로 읽는다."""
+    from .performance import is_user_mode, parse_duration
+    if not book.has_sheet(X.SHEET_PERF):
+        return []
+    t = book.table(X.SHEET_PERF, "시나리오 ID")
+    g = lambda r, c, d=None: (t.get(r, c, d) if t.has(c) else d)  # noqa: E731
+    out = []
+    for r in t.rows():
+        sid = str(g(r, "시나리오 ID", "") or "").strip()
+        if not sid or sid.startswith("["):
+            continue
+        dur_text = str(g(r, "지속 시간·방법", "") or "")
+        try:
+            dur = parse_duration(dur_text)
+        except Exception:
+            dur = 600
+        out.append({"id": sid, "name": str(g(r, "유형", "") or ""), "user": is_user_mode(g(r, "부하 방식", "")),
+                    "level": _num(g(r, "부하 수준 (목표 대비)"), 1.0), "duration": int(dur or 600),
+                    "users": int(_num(g(r, "동시 사용자 수"), 10)), "ramp": int(_num(g(r, "다 채우는 시간 (초)"), 0)),
+                    "loops": int(_num(g(r, "1명당 보낼 횟수"), 1)), "think": int(_num(g(r, "생각 시간 (ms)"), 0))})
+    return out
+
+
+def jmeter_scenario(cfg, itfs, crit, sc):
+    """시나리오 1개 = jmx 1개. 동시 사용자 방식이면 쓰레드 그룹 값(사용자 수·Ramp-up·루프) 그대로,
+    초당 건수 방식이면 목표 TPS × 부하 수준으로 처리량을 묶는다. 모든 값은 -J로 바꿀 수 있다."""
+    smp = ('<SwitchController guiclass="SwitchControlGui" testclass="SwitchController" testname="인터페이스 무작위 선택" enabled="true">'
+           + _s("SwitchController.value", "${__Random(0," + str(len(itfs) - 1) + ")}") + '</SwitchController><hashTree>'
+           + "".join(_sampler(cfg, i) for i in itfs) + "</hashTree>")
+    think = ""
+    if sc.get("think"):
+        think = ('<ConstantTimer guiclass="ConstantTimerGui" testclass="ConstantTimer" testname="생각 시간 (-Jthink, ms)" enabled="true">'
+                 + _s("ConstantTimer.delay", "${__P(think," + str(sc["think"]) + ")}") + '</ConstantTimer><hashTree/>')
+    if sc["user"]:
+        loops = sc["loops"] if sc["loops"] > 0 else -1
+        dur = None if loops > 0 else "${__P(duration," + str(sc["duration"]) + ")}"
+        name = (f"동시 사용자 {sc['users']}명, {sc['ramp']}초에 다 채움, 1명당 "
+                + (f"{loops}회 (총 {sc['users'] * loops}건)" if loops > 0 else f"{sc['duration']}초 동안 계속"))
+        body = (_thread_group(name, "${__P(threads," + str(sc["users"]) + ")}", "${__P(rampup," + str(sc["ramp"]) + ")}",
+                              "${__P(loops," + str(loops) + ")}", dur) + "<hashTree>" + think + smp + "</hashTree>")
+        title = f"{sc['id']} {sc['name']} - 동시 사용자 방식"
+    else:
+        tps = max(1, round(crit["tps"] * (sc["level"] or 1.0)))
+        threads = max(10, tps)
+        body = (_thread_group(f"초당 {tps}건, {sc['duration']}초", "${__P(threads," + str(threads) + ")}", "${__P(rampup,10)}", "-1",
+                              "${__P(duration," + str(sc["duration"]) + ")}") + "<hashTree>"
+                + '<ConstantThroughputTimer guiclass="TestBeanGUI" testclass="ConstantThroughputTimer" testname="초당 보낼 건수 (-Jtps)" enabled="true">'
+                + '<intProp name="calcMode">2</intProp>' + _s("throughput", "${__jexl3(${__P(tps," + str(tps) + ")} * 60)}")
+                + '</ConstantThroughputTimer><hashTree/>' + think + smp + "</hashTree>")
+        title = f"{sc['id']} {sc['name']} - 초당 {tps}건"
+    return _plan(title, body)
+
+
 def jmeter_burst(cfg, itf, n):
     pf = cfg.get("protocol_fields", {})
     tl = int(pf.get("txn_id_length", 20))
@@ -448,6 +503,14 @@ def export(cfg, book, out_dir, what=("jmeter", "k6"), burst_if=None, burst_n=30,
             p = os.path.join(out_dir, f"burst_{itf['id']}.jmx")
             open(p, "w", encoding="utf-8").write(jmeter_burst(cfg, itf, burst_n))
             files.append(p)
+        scs = perf_scenarios(book)
+        for sc in scs:
+            p = os.path.join(out_dir, f"scenario_{re.sub(r'[^0-9A-Za-z_-]', '_', sc['id'])}.jmx")
+            open(p, "w", encoding="utf-8").write(jmeter_scenario(cfg, itfs, crit, sc))
+            files.append(p)
+        if scs:
+            log(f"  성능 시나리오별 스크립트 {len(scs)}개 (동시 사용자 방식 {sum(x['user'] for x in scs)}개, "
+                f"초당 건수 방식 {sum(not x['user'] for x in scs)}개)")
         log(f"  JMeter: 인터페이스 {len(itfs)}개 (TCP {sum(i['conf'].get('protocol','tcp')=='tcp' for i in itfs)}, "
             f"HTTP {sum(i['conf'].get('protocol')=='http' for i in itfs)}), 목표 {crit['tps']:g}TPS")
     if "k6" in what:

@@ -83,6 +83,41 @@ class LoadRun:
         return time.perf_counter() - start
 
 
+    async def run_users(self, users, ramp_sec=0.0, loops=1, duration_sec=None, think_ms=0):
+        """JMeter 쓰레드 그룹 방식: 동시 사용자 users명을 ramp_sec초에 걸쳐 고르게 출발시키고,
+        각 사용자는 (응답을 받은 뒤 다음 거래를 보내는 식으로) loops번 보낸다.
+        loops가 0이면 duration_sec 동안 계속 보낸다. 예) 100명, 10초, 10회 = 1초에 10명씩 늘어 총 1000건."""
+        users = max(1, int(users))
+        loops = max(0, int(loops))
+        start = time.perf_counter()
+
+        async def user(i):
+            await asyncio.sleep(ramp_sec * i / users if users > 1 else 0)
+            clients, n = {}, 0
+            try:
+                while not self._stop:
+                    if loops and n >= loops:
+                        break
+                    if duration_sec is not None and time.perf_counter() - start >= duration_sec:
+                        break
+                    m = random.choices(self.mix, self.weights)[0]
+                    if_id = m.get("if_id", "default")
+                    if if_id not in clients:
+                        clients[if_id] = make_client(interface_conf(self.cfg, if_id), self.cfg["layouts"])
+                    fields = fill_fields(self.cfg, if_id, dict(m.get("data", {})))
+                    res = await clients[if_id].send(fields)
+                    res.expect = m.get("expect")
+                    self.results.append((if_id, fields, res))
+                    n += 1
+                    if think_ms:
+                        await asyncio.sleep(think_ms / 1000)
+            finally:
+                for c in clients.values():
+                    await c.close()
+        await asyncio.gather(*(user(i) for i in range(users)), return_exceptions=True)
+        return time.perf_counter() - start
+
+
 def summarize(results, code_field, success_codes, since=None, until=None):
     sel = [x for x in results if (since is None or x[2].sent_at >= since) and (until is None or x[2].sent_at < until)]
     n = len(sel)
