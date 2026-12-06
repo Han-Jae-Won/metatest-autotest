@@ -92,6 +92,8 @@ def encode(fields, fmt, layout=None, encoding="euc-kr", root="message", strict=T
     """필드 사전 → 본문 바이트."""
     fmt = norm(fmt, "json")
     f = _clean(fields)
+    if layout and L.has_list(layout):                  # 건수 항목이 비어 있으면 행 수로 (JSON·XML도)
+        f = L.fill_counts(layout, f)
     if fmt == "json":
         return json.dumps(f, ensure_ascii=False).encode("utf-8")
     if fmt == "xml":

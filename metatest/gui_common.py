@@ -33,8 +33,9 @@ COL_HELP = {
     "연계 방식": "동기(바로 응답) / 비동기(나중에 응답) / 배치(파일 일괄)", "메타 등록": "메타시스템에 등록됐는지",
     "요청 형식": "보내는 전문 모양: JSON(기본) / XML / 전문(고정길이). 비우면 설정 파일을 따름 (TCP=전문, HTTP=JSON)",
     "응답 형식": "받는 응답 모양: JSON(기본) / XML / 전문(고정길이). 요청과 달라도 됨",
-    "요청 구조": "단건(항목 한 벌) / 다건(같은 항목이 여러 행 반복) / 조합(공통 항목 + 반복 행). 반복은 설정 파일 레이아웃의 type: LIST",
-    "응답 구조": "단건 / 다건(예: 내역 여러 건) / 조합(예: 합계 + 내역 반복)",
+    "요청 구조": "단건(항목 한 벌) / 다건(같은 항목이 여러 행 반복) / 단건+다건(한 번 나오는 항목 + 반복 행). 반복할 항목은 '반복 항목' 칸 또는 레이아웃의 type: LIST",
+    "응답 구조": "단건 / 다건(예: 내역 여러 건) / 단건+다건(예: 합계 + 내역 반복)",
+    "반복 항목": "다건·단건+다건일 때 반복할 항목 이름 (쉼표로). 예) amount, card_no 최대 50  · 비우면 다건 = 공통 항목 뺀 전부. 레이아웃에 type: LIST가 있으면 그것을 씀",
     "대상 서버": "이 인터페이스만 보낼 서버 (🖥 서버 화면에 등록한 이름). 비우면 위에서 고른 기본 서버로 보냄",
     "확인 상태": "가정 / 확인 / 제외 (제외는 부하 스크립트에서 빠짐)",
     "TC ID": "테스트 케이스 번호. 예) TC-FEP-001", "시나리오 유형": "정상 / 오류 / 예외 / 경계값",
@@ -51,7 +52,7 @@ COL_HELP = {
 }
 CHOICES = {
     "구분": ["FEP", "EAI"], "연계 방식": ["동기", "비동기", "배치"], "요청 형식": ["JSON", "XML", "전문"], "응답 형식": ["JSON", "XML", "전문"],
-    "요청 구조": ["단건", "다건", "조합"], "응답 구조": ["단건", "다건", "조합"], "메타 등록": ["등록", "미등록"], "확인 상태": ["가정", "확인", "제외"],
+    "요청 구조": ["단건", "다건", "단건+다건"], "응답 구조": ["단건", "다건", "단건+다건"], "메타 등록": ["등록", "미등록"], "확인 상태": ["가정", "확인", "제외"],
     "시나리오 유형": ["정상", "오류", "예외", "경계값"], "수행 결과": ["미수행", "성공", "실패"], "테스트 단계": ["연계", "통합"],
     "상태": ["등록", "조치중", "수정완료", "재검증중", "재오픈", "종료", "취소"], "등급": ["치명", "높음", "보통", "낮음"],
     "원인 구분": ["메타 등록 오류", "프로그램", "기관", "환경", "테스트 데이터"], "재검증 결과": ["통과", "실패"], "대사 결과": ["일치", "불일치"],
@@ -185,7 +186,7 @@ def tip(w, text):
 class RowDialog(tk.Toplevel):
     """한 행을 항목별로 편집하는 창. on_save(values) → 오류 문자열 또는 None."""
 
-    def __init__(self, master, title, cols, values, on_save, readonly=(), fam="TkDefaultFont", help_map=None):
+    def __init__(self, master, title, cols, values, on_save, readonly=(), fam="TkDefaultFont", help_map=None, extra_buttons=None):
         super().__init__(master)
         self.title(title)
         self.transient(master.winfo_toplevel())
@@ -193,7 +194,7 @@ class RowDialog(tk.Toplevel):
         help_map = help_map or COL_HELP
         outer = ttk.Frame(self, padding=12)
         outer.pack(fill=tk.BOTH, expand=True)
-        canvas = tk.Canvas(outer, highlightthickness=0, width=760, height=min(560, 44 * len(cols) + 20))
+        canvas = tk.Canvas(outer, highlightthickness=0, width=760 + (230 if extra_buttons else 0), height=min(560, 44 * len(cols) + 20))
         sb = ttk.Scrollbar(outer, orient=tk.VERTICAL, command=canvas.yview)
         body = ttk.Frame(canvas)
         body.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
@@ -214,6 +215,17 @@ class RowDialog(tk.Toplevel):
                     t.configure(state=tk.DISABLED, bg="#f5f5f5")
                 t.grid(row=i * 2, column=1, sticky="w", pady=(6, 0))
                 self.texts[c] = t
+                if c in (extra_buttons or {}) and not ro:      # 예) 요청 데이터 → 입력 에디터
+                    label, fn = extra_buttons[c]
+
+                    def get(t=t):
+                        return t.get("1.0", tk.END).strip()
+
+                    def setter(v, t=t):
+                        t.delete("1.0", tk.END)
+                        t.insert("1.0", v)
+                    ttk.Button(body, text=label, command=lambda fn=fn, g=get, st=setter: fn(g, st, self.current)
+                               ).grid(row=i * 2, column=2, sticky="nw", padx=(6, 0), pady=(6, 0))
             else:
                 var = tk.StringVar(value=v)
                 if c in CHOICES and not ro:
@@ -246,6 +258,11 @@ class RowDialog(tk.Toplevel):
             self.grab_set()
         except tk.TclError:
             pass
+
+    def current(self):
+        vals = {c: v.get().strip() for c, v in self.vars.items()}
+        vals.update({c: t.get("1.0", tk.END).strip() for c, t in self.texts.items()})
+        return vals
 
     def _save(self):
         vals = {c: v.get().strip() for c, v in self.vars.items()}

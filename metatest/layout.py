@@ -20,6 +20,25 @@ class LayoutError(ValueError):
     pass
 
 
+COMBO = "단건+다건"             # 단건 항목 + 반복 행 (예전 이름: 조합)
+
+
+def norm_struct(s):
+    """구조 이름 통일: 조합·단건+다건·혼합 → 단건+다건, 다건·복수 → 다건, 그 밖 → 단건 (빈 값은 '')."""
+    s = str(s or "").replace(" ", "").strip()
+    if not s:
+        return ""
+    if s in ("조합", "혼합", COMBO, "다건+단건") or ("단건" in s and "다건" in s):
+        return COMBO
+    if s in ("다건", "복수", "반복"):
+        return "다건"
+    return "단건"
+
+
+def is_multi(s):
+    return norm_struct(s) in ("다건", COMBO)
+
+
 def is_list(f):
     return str(f.get("type", "AN")).upper() == "LIST"
 
@@ -43,7 +62,7 @@ def structure(layout, common=()):
         return "단건"
     counts = {f.get("count_field") for f in layout if is_list(f)}
     other = [f for f in layout if not is_list(f) and f["name"] not in counts and f["name"] not in common and not f.get("response")]
-    return "조합" if other else "다건"
+    return COMBO if other else "다건"
 
 
 def rows_of(v):
@@ -72,7 +91,8 @@ def fill_counts(layout, values):
             cf = f.get("count_field")
             if cf and str(out.get(cf, "")).strip() == "":
                 out[cf] = str(len(rows))
-    return out
+    names = [f["name"] for f in layout]                  # 레이아웃 순서 유지 (XML·JSON 항목 순서)
+    return {**{n: out[n] for n in names if n in out}, **{k: v for k, v in out.items() if k not in names}}
 
 
 def _field_bytes(f, v, encoding, strict, loose):
@@ -188,4 +208,56 @@ def flatten(layout, values, prefix=""):
                 out += flatten(f["fields"], r, f"{prefix}{f['name']}[{i}].")
         else:
             out.append((prefix + f["name"], f, values.get(f["name"], None) if f["name"] in values else None))
+    return out
+
+
+COMMON_DEFAULT = ("txn_id", "if_id", "msg_type", "resp_code", "resp_msg", "test_flag")
+
+
+def common_fields(pf=None):
+    """공통 항목(거래고유번호·인터페이스ID·거래구분·응답코드·응답메시지·테스트플래그) 이름 집합."""
+    pf = pf or {}
+    out = {pf.get(k) for k in ("txn_id_field", "if_id_field", "msg_type_field", "code_field")} | set(COMMON_DEFAULT)
+    return {x for x in out if x}
+
+
+def parse_repeat(spec):
+    """인터페이스 목록 '반복 항목' 칸: "amount, card_no 최대 50" → (["amount", "card_no"], 50). 비면 ([], 20)"""
+    import re
+    spec = str(spec or "")
+    m = re.search(r"최대\s*(\d+)", spec)
+    mx = int(m.group(1)) if m else 20
+    spec = re.sub(r"최대\s*\d+", " ", spec)
+    names = [x for x in re.split(r"[,\s/·]+", spec) if x]
+    return names, mx
+
+
+def derive(layout, struct, spec="", common=COMMON_DEFAULT):
+    """레이아웃에 반복 항목(LIST)이 없는데 구조가 다건·조합이면, 반복 항목을 만들어 붙인 새 레이아웃을 돌려준다.
+    - 반복할 항목: '반복 항목' 칸에 적은 이름들. 비어 있으면 다건 = 공통 항목을 뺀 전부, 조합 = 만들 수 없음(None)
+    - 반복 항목 자리에 건수 항목 item_cnt(숫자 3자리)와 반복 묶음 items(XML 태그 item)가 들어간다
+    바꿀 것이 없으면 None."""
+    struct = norm_struct(struct)
+    if not layout or struct not in ("다건", COMBO) or has_list(layout):
+        return None
+    names, mx = parse_repeat(spec)
+    if not names:
+        if struct != "다건":
+            return None
+        names = [f["name"] for f in layout if f["name"] not in common]
+    names = [n for n in names if any(f["name"] == n for f in layout)]
+    if not names:
+        return None
+    out, placed = [], False
+    rep = [dict(f) for f in layout if f["name"] in names]
+    for f in layout:
+        if f["name"] in names:
+            if not placed:
+                out.append({"name": "item_cnt", "length": len(str(mx)) if mx >= 1000 else 3, "type": "N", "label": "반복 건수",
+                            "desc": "비우면 행 수로 자동 채움"})
+                out.append({"name": "items", "type": "LIST", "label": "반복 항목", "count_field": "item_cnt", "max": mx,
+                            "item_tag": "item", "fields": rep, "_derived": True})
+                placed = True
+            continue
+        out.append(f)
     return out

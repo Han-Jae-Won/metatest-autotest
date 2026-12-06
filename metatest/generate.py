@@ -8,6 +8,7 @@
 import json
 
 from . import excel_io as X
+from . import layout as L
 
 DEFAULT_TEMPLATES = {
     "FEP": [
@@ -66,7 +67,7 @@ def multi_templates(cfg, if_id, req_struct, res_struct):
     except Exception:
         lay = []
     lst = next((f for f in lay if L.is_list(f)), None)
-    if req_struct in ("다건", "조합"):
+    if L.is_multi(req_struct):
         if lst is None:
             out.append({"유형": "정상", "내용": "[요청 다건] 여러 행 송신 (레이아웃에 반복 항목 정의 필요)", "기대": "모든 행 처리"})
         else:
@@ -89,7 +90,7 @@ def multi_templates(cfg, if_id, req_struct, res_struct):
             if lst.get("count_field"):
                 out.append({"유형": "오류", "내용": "[요청 다건] 건수 항목과 실제 행 수 불일치", "기대": "포맷 오류로 거절",
                             "요청": {name: rows(2), "_mode": "count_mismatch"}, "코드": "!00"})
-    if res_struct in ("다건", "조합"):
+    if L.is_multi(res_struct):
         out += [
             {"유형": "정상", "내용": "[응답 다건] 여러 건 응답을 건수 항목대로 읽음", "기대": "건수 항목 = 실제 행 수, 행 값 잘림 없음",
              "요청": {}, "코드": "00"},
@@ -149,7 +150,7 @@ def run(cfg, book, log=print):
         if tps is None:
             tps = templates.get(kind, [])
         rq, rs = str(ifs.get(r, "요청 구조", "") or ""), str(ifs.get(r, "응답 구조", "") or "")
-        if rq in ("다건", "조합") or rs in ("다건", "조합"):
+        if L.is_multi(rq) or L.is_multi(rs):
             tps = list(tps) + multi_templates(cfg, if_id, rq, rs)
         base = base_values(cfg, if_id)
         for i, tp in enumerate(tps, 1):

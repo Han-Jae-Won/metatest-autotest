@@ -32,13 +32,16 @@ metatest 툴을 **실제 서버처럼 동작하는 대상**에 돌려 보기 위
 - `text/plain`: 고정길이 전문. 레이아웃은 `application.yml`의 `app.eai.layout` (툴 config의 `layouts.eai_json`과 같음), EUC-KR
 - 형식이 틀리거나 전문 길이가 다르면 응답코드 30(포맷 오류)
 
-## 다건·조합 인터페이스 (IF-EAI-007, IF-EAI-008)
+## 다건·단건+다건 인터페이스 (IF-EAI-007, 008, 009)
 
 `eai/MultiRecord.java`가 처리합니다. 형식은 위와 같이 Content-Type/Accept로 정합니다.
-- IF-EAI-007 거래내역 조회: 요청 `member_no`, `req_cnt` → 응답 `member_no`, `total_amt`, `rec_cnt` + `records`(최대 20줄, XML 태그 `rec`). 조합 구조.
+- IF-EAI-007 거래내역 조회: 요청 `member_no`, `req_cnt` → 응답 `member_no`, `total_amt`, `rec_cnt` + `records`(최대 20줄, XML 태그 `rec`). 단건+다건 구조.
   회원번호가 0/공백이면 13, req_cnt > 20이면 14.
 - IF-EAI-008 가맹점 일괄 등록: 요청 `item_cnt` + `items`(최대 20줄, XML 태그 `merchant`) → 응답 처리 건수. 다건 구조.
   건수 칸과 실제 줄 수가 다르면 30, 0건이면 13, 20건 초과면 14, 수수료율 > 1000이 섞이면 52(일부 실패).
+- IF-EAI-009 결제 일괄 승인: 요청 `member_no`, `cust_name`, `item_cnt` + `items`(카드번호·금액, 최대 20줄, XML 태그 `pay`) →
+  응답 `total_amt`, `ok_cnt`, `fail_cnt`, `item_cnt` + `items`(순번·금액·결과코드). 요청·응답 모두 단건+다건.
+  금액 0 또는 100만 원 초과·카드번호 없음인 건만 51, 하나라도 있으면 전체 52. 건수 불일치 30, 회원번호 0 또는 0건 13, 20건 초과 14, E1 51.
 - `test_flag`: TO/TA = 8초 지연(툴에서는 68·타임아웃), DL = 2초 지연, E1 = 51 거절.
 
 ## 실행

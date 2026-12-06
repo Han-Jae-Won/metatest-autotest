@@ -42,6 +42,23 @@ def interface_conf(cfg, if_id):
         merged["_server"] = srv.get("이름")
     if "url" in merged:
         merged["url"] = merged["url"].replace("{IF_ID}", if_id)
+    # 인터페이스 목록의 요청·응답 구조가 다건·조합인데 레이아웃에 반복 항목이 없으면, '반복 항목' 칸으로 반복 묶음을 만든다
+    st = (cfg.get("_if_struct") or {}).get(if_id)
+    if st:
+        from . import layout as L
+        lays = cfg.setdefault("layouts", {})
+        base_req = merged.get("request_layout")
+        base_res = merged.get("response_layout") or base_req
+        common = L.common_fields(cfg.get("protocol_fields"))
+        for key, base, struct in (("request_layout", base_req, st[0]), ("response_layout", base_res, st[1])):
+            if not base:
+                continue
+            merged[key] = base
+            d = L.derive(lays.get(base), struct, st[2], common)
+            if d:
+                name = f"{base}@{if_id}:{'req' if key == 'request_layout' else 'res'}"
+                lays[name] = d
+                merged[key] = name
     # 인터페이스 목록의 '요청 형식'·'응답 형식'(JSON/XML/전문)이 있으면 설정 파일 값보다 우선
     from .msgformat import norm
     req, res = (cfg.get("_if_formats") or {}).get(if_id, (None, None))
@@ -66,6 +83,12 @@ def apply_formats(cfg, book):
             out[iid] = (t.get(r, "요청 형식", None) if t.has("요청 형식") else None,
                         t.get(r, "응답 형식", None) if t.has("응답 형식") else None)
     cfg["_if_formats"] = out
+    cfg["_if_struct"] = {}
+    for r in t.rows():
+        iid = str(t.get(r, "인터페이스 ID") or "").strip()
+        if iid:
+            g = (lambda c: (t.get(r, c, "") or "") if t.has(c) else "")
+            cfg["_if_struct"][iid] = (g("요청 구조"), g("응답 구조"), g("반복 항목"))
     # 인터페이스 목록의 '대상 서버' (테스트 DB에 등록된 서버 이름)
     db = getattr(book, "db", None)
     if db is not None and t.has("대상 서버"):

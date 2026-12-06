@@ -49,7 +49,7 @@ layouts:
     - {name: resp_code, length: 2,  type: AN, label: 응답코드, response: true}
     - {name: resp_msg,  length: 40, type: AN, label: 응답메시지, response: true}
 
-  # 다건·조합 연습 (샘플 서버 IF-EAI-007·008). type: LIST = 반복 항목, count_field = 건수 항목, max = 최대 건수
+  # 다건·단건+다건 연습 (샘플 서버 IF-EAI-007·008). type: LIST = 반복 항목, count_field = 건수 항목, max = 최대 건수
   eai_txn_inq_req:          # 거래내역 조회 요청 (단건)
     - {name: msg_type,  length: 4,  type: N,  label: 거래구분, keep_zeros: true}
     - {name: txn_id,    length: 20, type: AN, label: 거래고유번호}
@@ -59,7 +59,7 @@ layouts:
     - {name: to_date,   length: 8,  type: N,  label: 조회 종료일, example: "20261201"}
     - {name: req_cnt,   length: 3,  type: N,  label: 조회 건수, example: "3", desc: "샘플 서버 연습용: 돌려받을 건수 (0 = 결과 없음, 21 이상 = 14 건수 초과)"}
     - {name: test_flag, length: 2,  type: AN, label: 테스트플래그, values: ["", "E1", "TO", "DL"]}
-  eai_txn_inq_res:          # 거래내역 조회 응답 (조합: 회원·합계 + 거래내역 반복)
+  eai_txn_inq_res:          # 거래내역 조회 응답 (단건+다건: 회원·합계 + 거래내역 반복)
     - {name: msg_type,  length: 4,  type: N,  label: 거래구분, keep_zeros: true}
     - {name: txn_id,    length: 20, type: AN, label: 거래고유번호}
     - {name: if_id,     length: 12, type: AN, label: 인터페이스ID}
@@ -104,6 +104,44 @@ layouts:
     - {name: item_cnt,  length: 3,  type: N,  label: 받은 건수}
     - {name: ok_cnt,    length: 3,  type: N,  label: 성공 건수}
     - {name: fail_cnt,  length: 3,  type: N,  label: 실패 건수}
+  eai_pay_req:              # 결제 일괄 승인 요청 (단건+다건: 회원·고객명 + 결제 반복)
+    - {name: msg_type,  length: 4,  type: N,  label: 거래구분, keep_zeros: true}
+    - {name: txn_id,    length: 20, type: AN, label: 거래고유번호}
+    - {name: if_id,     length: 12, type: AN, label: 인터페이스ID}
+    - {name: member_no, length: 10, type: N,  label: 회원번호, example: "1000012345", desc: "0000000000 = 회원 없음(13)"}
+    - {name: cust_name, length: 20, type: AN, label: 고객명, example: "홍길동"}
+    - {name: test_flag, length: 2,  type: AN, label: 테스트플래그, values: ["", "E1", "TO", "DL"]}
+    - {name: item_cnt,  length: 3,  type: N,  label: 결제 건수, desc: "비우면 행 수로 자동"}
+    - name: items
+      type: LIST
+      label: 결제 목록
+      count_field: item_cnt
+      max: 20
+      item_tag: pay
+      fields:
+        - {name: card_no, length: 16, type: AN, label: 카드번호, example: "9410123456789012"}
+        - {name: amount,  length: 12, type: N,  label: 금액, example: "10000", desc: "1~1,000,000원 (넘으면 그 건만 51)"}
+  eai_pay_res:              # 결제 일괄 승인 응답 (단건+다건: 합계 + 건별 결과 반복)
+    - {name: msg_type,  length: 4,  type: N,  label: 거래구분, keep_zeros: true}
+    - {name: txn_id,    length: 20, type: AN, label: 거래고유번호}
+    - {name: if_id,     length: 12, type: AN, label: 인터페이스ID}
+    - {name: resp_code, length: 2,  type: AN, label: 응답코드, response: true}
+    - {name: resp_msg,  length: 40, type: AN, label: 응답메시지, response: true}
+    - {name: member_no, length: 10, type: N,  label: 회원번호}
+    - {name: total_amt, length: 15, type: N,  label: 승인 합계}
+    - {name: ok_cnt,    length: 3,  type: N,  label: 성공 건수}
+    - {name: fail_cnt,  length: 3,  type: N,  label: 실패 건수}
+    - {name: item_cnt,  length: 3,  type: N,  label: 결과 건수}
+    - name: items
+      type: LIST
+      label: 건별 결과
+      count_field: item_cnt
+      max: 20
+      item_tag: pay
+      fields:
+        - {name: seq,    length: 3,  type: N,  label: 순번}
+        - {name: amount, length: 12, type: N,  label: 금액}
+        - {name: result, length: 2,  type: AN, label: 결과코드}
 
 # 인터페이스별 접속 정보. 시트의 '인터페이스 ID'로 찾고, 없으면 default를 쓴다.
 interfaces:
@@ -121,7 +159,7 @@ interfaces:
     # request_format: json     # json | xml | fixed(전문). 인터페이스 목록의 '요청 형식'·'응답 형식'이 있으면 그것이 우선
     # response_format: json
     # xml_root: message
-  IF-EAI-007:               # 거래내역 조회: 요청 단건 → 응답 조합 (다건 응답)
+  IF-EAI-007:               # 거래내역 조회: 요청 단건 → 응답 단건+다건 (다건 응답)
     protocol: http
     url: http://127.0.0.1:9102/if/IF-EAI-007
     request_layout: eai_txn_inq_req
@@ -131,6 +169,11 @@ interfaces:
     url: http://127.0.0.1:9102/if/IF-EAI-008
     request_layout: eai_mch_reg_req
     response_layout: eai_mch_reg_res
+  IF-EAI-009:               # 결제 일괄 승인: 요청 단건+다건 → 응답 단건+다건
+    protocol: http
+    url: http://127.0.0.1:9102/if/IF-EAI-009
+    request_layout: eai_pay_req
+    response_layout: eai_pay_res
   # IF-FEP-001:
   #   protocol: tcp
   #   host: 10.10.1.21

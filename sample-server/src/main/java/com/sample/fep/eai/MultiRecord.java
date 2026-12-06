@@ -25,6 +25,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
  * <ul>
  *   <li>IF-EAI-007 카드 거래내역 조회: 요청 단건 → 응답 조합 (회원·합계 + 거래내역 반복)</li>
  *   <li>IF-EAI-008 가맹점 일괄 등록: 요청 다건 (건수 + 가맹점 반복) → 응답 단건 (성공·실패 건수)</li>
+ *   <li>IF-EAI-009 결제 일괄 승인: 요청 단건+다건 (회원·고객명 + 결제 반복) → 응답 단건+다건 (합계 + 건별 결과 반복)</li>
  * </ul>
  * 형식은 JSON / XML / 고정길이 전문(EUC-KR, 건수 × 행 길이 가변 반복) 모두 받는다.
  */
@@ -53,6 +54,12 @@ public final class MultiRecord {
     static final List<F> REG_RES = concat(HEAD, F.a("resp_code", 2), F.a("resp_msg", 40), F.n("item_cnt", 3),
             F.n("ok_cnt", 3), F.n("fail_cnt", 3));
 
+    static final List<F> PAY_REQ = concat(HEAD, F.n("member_no", 10), F.a("cust_name", 20), F.a("test_flag", 2), F.n("item_cnt", 3),
+            F.list("items", "item_cnt", MAX, "pay", F.a("card_no", 16), F.n("amount", 12)));
+    static final List<F> PAY_RES = concat(HEAD, F.a("resp_code", 2), F.a("resp_msg", 40), F.n("member_no", 10),
+            F.n("total_amt", 15), F.n("ok_cnt", 3), F.n("fail_cnt", 3), F.n("item_cnt", 3),
+            F.list("items", "item_cnt", MAX, "pay", F.n("seq", 3), F.n("amount", 12), F.a("result", 2)));
+
     private static final String[] SHOPS = {"편의점 강남점", "주유소 서초", "온라인몰", "카페 역삼", "마트 잠실", "택시", "서점 광화문", "약국"};
 
     private final Charset cs;
@@ -63,12 +70,16 @@ public final class MultiRecord {
     }
 
     static boolean handles(String ifId) {
-        return "IF-EAI-007".equals(ifId) || "IF-EAI-008".equals(ifId);
+        return "IF-EAI-007".equals(ifId) || "IF-EAI-008".equals(ifId) || "IF-EAI-009".equals(ifId);
     }
 
-    static List<F> requestLayout(String ifId) { return "IF-EAI-007".equals(ifId) ? INQ_REQ : REG_REQ; }
+    static List<F> requestLayout(String ifId) {
+        return switch (ifId) { case "IF-EAI-007" -> INQ_REQ; case "IF-EAI-009" -> PAY_REQ; default -> REG_REQ; };
+    }
 
-    static List<F> responseLayout(String ifId) { return "IF-EAI-007".equals(ifId) ? INQ_RES : REG_RES; }
+    static List<F> responseLayout(String ifId) {
+        return switch (ifId) { case "IF-EAI-007" -> INQ_RES; case "IF-EAI-009" -> PAY_RES; default -> REG_RES; };
+    }
 
     private static List<F> concat(List<F> head, F... rest) {
         List<F> out = new ArrayList<>(head);
@@ -92,6 +103,9 @@ public final class MultiRecord {
         }
         if ("DL".equals(flag)) {
             com.sample.fep.common.ControlState.sleep(2000);
+        }
+        if ("IF-EAI-009".equals(ifId)) {
+            return payment(req, res, "E1".equals(flag));
         }
         if ("E1".equals(flag) && "IF-EAI-008".equals(ifId)) {
             res.put("item_cnt", "0");
@@ -161,6 +175,61 @@ public final class MultiRecord {
         res.put("ok_cnt", String.valueOf(ok));
         res.put("fail_cnt", String.valueOf(fail));
         return res;
+    }
+
+    /** 결제 일괄 승인: 카드번호 없음·금액 0 또는 100만 원 초과인 건은 51, 나머지 00. 하나라도 51이면 전체 52(일부 실패) */
+    private Map<String, Object> payment(Map<String, Object> req, Map<String, Object> res, boolean reject) {
+        List<Map<String, Object>> items = rows(req.get("items"));
+        String member = str(req.get("member_no"));
+        String cntText = str(req.get("item_cnt"));
+        int cnt = cntText.isBlank() ? items.size() : toInt(cntText, -1);
+        res.put("member_no", member);
+        List<Map<String, Object>> out = new ArrayList<>();
+        long total = 0;
+        int ok = 0, fail = 0;
+        if (cnt != items.size()) {
+            code(res, "30", "포맷 오류: 건수 " + cntText + " ≠ 실제 " + items.size() + "건");
+        } else if (member.isBlank() || member.chars().allMatch(c -> c == '0')) {
+            code(res, "13", "회원 없음");
+        } else if (items.isEmpty()) {
+            code(res, "13", "승인할 결제 없음");
+        } else if (items.size() > MAX) {
+            code(res, "14", "건수 초과 (최대 " + MAX + "건)");
+        } else if (reject) {
+            code(res, "51", "승인 거절");
+        } else {
+            int i = 0;
+            for (Map<String, Object> it : items) {
+                long amt = toLong(it.get("amount"));
+                boolean good = !str(it.get("card_no")).isBlank() && amt > 0 && amt <= 1_000_000L;
+                Map<String, Object> r = new LinkedHashMap<>();
+                r.put("seq", String.valueOf(++i));
+                r.put("amount", String.valueOf(Math.max(0, amt)));
+                r.put("result", good ? "00" : "51");
+                out.add(r);
+                if (good) {
+                    ok++;
+                    total += amt;
+                } else {
+                    fail++;
+                }
+            }
+            code(res, fail == 0 ? "00" : "52", fail == 0 ? "정상 처리" : "일부 승인 실패 (금액 1~1,000,000원, 카드번호 필수)");
+        }
+        res.put("total_amt", String.valueOf(total));
+        res.put("ok_cnt", String.valueOf(ok));
+        res.put("fail_cnt", String.valueOf(fail));
+        res.put("item_cnt", String.valueOf(out.size()));
+        res.put("items", out);
+        return res;
+    }
+
+    private static long toLong(Object v) {
+        try {
+            return Long.parseLong(str(v).trim());
+        } catch (NumberFormatException e) {
+            return -1;
+        }
     }
 
     private static Map<String, Object> code(Map<String, Object> res, String c, String msg) {

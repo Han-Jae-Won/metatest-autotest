@@ -19,7 +19,7 @@ SHEET_IFS, SHEET_CASES, SHEET_DEFECTS, SHEET_PERF, SHEET_DR = "인터페이스�
 
 # 시트별: (키 열, 기본 열 목록, 자동 계산 열)
 SHEETS = {
-    SHEET_IFS: ("인터페이스 ID", ["인터페이스 ID", "인터페이스명", "구분", "대상 기관·시스템", "연계 방식", "요청 형식", "응답 형식", "요청 구조", "응답 구조", "대상 서버",
+    SHEET_IFS: ("인터페이스 ID", ["인터페이스 ID", "인터페이스명", "구분", "대상 기관·시스템", "연계 방식", "요청 형식", "응답 형식", "요청 구조", "응답 구조", "반복 항목", "대상 서버",
                               "메타 등록", "확인 상태",
                               "케이스 수", "성공 수", "커버리지"], ["케이스 수", "성공 수", "커버리지"]),
     SHEET_CASES: ("TC ID", ["TC ID", "테스트 단계", "구분", "인터페이스 ID", "대상(기관·시스템)", "시나리오 유형", "테스트 내용", "기대 결과",
@@ -140,6 +140,10 @@ class TestDB:
         c.commit()
         if new_formats:                               # 형식 열이 새로 생긴 예전 DB: FEP = 전문, EAI = JSON
             self.fill_formats()
+        elif SHEET_IFS in self.sheets():               # 구조 이름 '조합' → '단건+다건'
+            for col in ("요청 구조", "응답 구조"):
+                c.execute(f"UPDATE {q(SHEET_IFS)} SET {q(col)}='단건+다건' WHERE {q(col)}='조합'")
+            c.commit()
 
     def seed_defaults(self):
         for sheet, items in DEFAULT_SETTINGS.items():
@@ -153,6 +157,8 @@ class TestDB:
     def fill_formats(self, group=None):
         """요청·응답 형식이 빈 인터페이스를 채운다: FEP = 전문, 그 밖(EAI 등) = JSON."""
         n = 0
+        for col in ("요청 구조", "응답 구조"):          # 예전 이름 '조합' → '단건+다건'
+            self.con.execute(f"UPDATE {q(SHEET_IFS)} SET {q(col)}='단건+다건' WHERE {q(col)}='조합'")
         for col in ("요청 형식", "응답 형식", "요청 구조", "응답 구조"):
             val = ("CASE WHEN UPPER(COALESCE(구분,''))='FEP' THEN '전문' ELSE 'JSON' END" if "형식" in col else "'단건'")
             sql = f"UPDATE {q(SHEET_IFS)} SET {q(col)} = {val} WHERE COALESCE({q(col)}, '')=''"
@@ -170,6 +176,14 @@ class TestDB:
         for r in self.rows(SHEET_IFS, group=group)[1]:
             if r.get("인터페이스 ID"):
                 out[str(r["인터페이스 ID"]).strip()] = (r.get("요청 형식") or None, r.get("응답 형식") or None)
+        return out
+
+    def interface_structs(self, group=None):
+        """{인터페이스 ID: (요청 구조, 응답 구조, 반복 항목)}"""
+        out = {}
+        for r in self.rows(SHEET_IFS, group=group)[1]:
+            if r.get("인터페이스 ID"):
+                out[str(r["인터페이스 ID"]).strip()] = (r.get("요청 구조") or "", r.get("응답 구조") or "", r.get("반복 항목") or "")
         return out
 
     def interface_servers(self, group=None):

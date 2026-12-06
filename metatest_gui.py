@@ -234,6 +234,9 @@ class App(tk.Tk):
             fm = self.db.interface_formats()
             fm.update(self.db.interface_formats(self.st.get("group")) if self.st.get("group") else {})
             cfg["_if_formats"] = fm
+            ss = self.db.interface_structs()            # 요청·응답 구조와 반복 항목 (다건·조합)
+            ss.update(self.db.interface_structs(self.st.get("group")) if self.st.get("group") else {})
+            cfg["_if_struct"] = ss
             sm = self.db.interface_servers()            # 인터페이스별 '대상 서버' (비면 위에서 고른 기본 서버)
             sm.update(self.db.interface_servers(self.st.get("group")) if self.st.get("group") else {})
             DB.apply_if_servers(cfg, self.db, sm)
@@ -937,7 +940,8 @@ class App(tk.Tk):
             self._fill_group_combo()
             self.data_load()
             return None
-        RowDialog(self, title, cols, values, save, readonly=self._readonly_cols(sheet), fam=self.fam)
+        extra = {"요청 데이터": ("📝 입력 에디터 (JSON·XML·전문)", self._case_editor)} if sheet == DB.SHEET_CASES else None
+        RowDialog(self, title, cols, values, save, readonly=self._readonly_cols(sheet), fam=self.fam, extra_buttons=extra)
 
     def data_add(self):
         sheet = self.v_sheet.get()
@@ -1617,6 +1621,9 @@ class App(tk.Tk):
         bf.pack(fill=tk.X, pady=8)
         ttk.Button(bf, text="보내기", style="Big.Primary.TButton", command=self.send_single).pack(side=tk.LEFT)
         tip(ttk.Button(bf, text="미리보기", command=self.preview_single), "실제로 나갈 전문을 항목별로 보여 줍니다. 보내지는 않습니다").pack(side=tk.LEFT, padx=6)
+        tip(ttk.Button(bf, text="📝 입력 에디터", command=self.open_input_editor),
+            "지금 입력을 JSON·XML·전문 세 칸으로 나란히 보여 줍니다. 아무 칸이나 고치면 나머지가 자동으로 바뀌고, 반복 행(다건)도 늘리고 줄일 수 있습니다"
+            ).pack(side=tk.LEFT)
         b2 = ttk.Frame(bf)
         self.advanced(b2, side=tk.LEFT)
         tip(ttk.Button(b2, text="같은 거래 재전송", command=lambda: self.send_follow("0201")),
@@ -1703,7 +1710,7 @@ class App(tk.Tk):
         warn = ""
         for col, actual in (("요청 구조", st_req), ("응답 구조", st_res)):
             want = row_if.get(col)
-            if want in ("다건", "조합") and actual == "단건":
+            if LY.is_multi(want) and actual == "단건":
                 warn += f"  ⚠ 인터페이스 목록은 {col} '{want}'인데 레이아웃에 반복 항목(type: LIST)이 없음"
         self.if_info.configure(text=f"{if_id} {name}  ·  {'HTTP' if proto == 'http' else 'TCP'} → {where}  ·  "
                                     f"요청 {MF.label(req_fmt)}·{st_req} / 응답 {MF.label(res_fmt)}·{st_res}"
@@ -1905,6 +1912,66 @@ class App(tk.Tk):
             self.single_malformed = True
         return data
 
+    def _sent_text(self, fields, layout):
+        """보낸 본문을 요청 형식 그대로 (한 줄, 600자까지)."""
+        try:
+            if self.cur["req_fmt"] == "json":
+                t = json.dumps(fields, ensure_ascii=False)
+            else:
+                enc = self.cur["conf"].get("encoding", "euc-kr")
+                t = MF.to_text(LY.fill_counts(layout, fields) if layout else fields, self.cur["req_fmt"], layout, enc,
+                               self.cur["conf"].get("xml_root", "message"))
+                t = re.sub(r">\s+<", "><", t)
+        except Exception:
+            t = json.dumps(fields, ensure_ascii=False)
+        return t[:600] + (" …" if len(t) > 600 else "")
+
+    # ------------------------------------------------------------------ 입력 에디터 (JSON·XML·전문 동시 보기)
+    def _editor_ctx(self, if_id):
+        from metatest.config import interface_conf
+        cfg = self.load_cfg()
+        conf = interface_conf(cfg, if_id or "default")
+        proto = conf.get("protocol", "tcp").lower()
+        pf = cfg.get("protocol_fields", {})
+        return {"layout": cfg.get("layouts", {}).get(conf.get("request_layout")) or [],
+                "fmt": MF.norm(conf.get("request_format"), "fixed" if proto == "tcp" else "json"),
+                "enc": conf.get("encoding", "euc-kr"), "root": conf.get("xml_root", "message"),
+                "common": LY.common_fields(pf)}
+
+    def _if_ids(self):
+        return list(self.cb_if.cget("values")) if hasattr(self, "cb_if") else []
+
+    def open_input_editor(self, if_id=None, fields=None, on_apply=None):
+        """1건 보내기에서 열면 지금 입력으로, 적용하면 화면에 다시 채운다."""
+        from metatest.input_editor import InputEditor
+        if on_apply is None:
+            if not self.cur:
+                return
+            if_id = self.cur["if_id"]
+            fields = self._collect() or {}
+
+            def on_apply(f, iid):
+                if iid != self.v_if.get():
+                    self.v_if.set(iid)
+                self._single_reload(prefill={k: v for k, v in f.items() if not str(k).startswith("_")})
+                self.log("GUI", f"입력 에디터 값 적용: {iid}")
+        InputEditor(self, self._editor_ctx, if_id or "default", fields, on_apply, self._if_ids(), fam=self.fam)
+
+    def _case_editor(self, get, setter, vals):
+        """케이스 편집 창의 '요청 데이터' → 입력 에디터. 건수 칸·빈 값·자동 채번 항목은 빼고 JSON으로 되돌려 쓴다."""
+        if_id = str(vals().get("인터페이스 ID") or "").strip() or "default"
+        try:
+            data = json.loads(get() or "{}")
+        except ValueError:
+            data = {}
+
+        def apply(f, iid):
+            ctx = self._editor_ctx(iid)
+            counts = {x.get("count_field") for x in ctx["layout"] if LY.is_list(x)}
+            out = {k: v for k, v in f.items() if k not in counts and v not in ("", None) and k not in ("txn_id", "if_id")}
+            setter(json.dumps(out, ensure_ascii=False))
+        self.open_input_editor(if_id, data if isinstance(data, dict) else {}, apply)
+
     def preview_single(self):
         if not self.cur:
             return
@@ -1997,7 +2064,7 @@ class App(tk.Tk):
             self.last_txn = tid
             code = res.code(code_f)
             labels = {}
-            for lay_ in (layout, self.cur.get("res_layout") or []):
+            for lay_ in (self.cur.get("res_layout") or [], layout):   # 응답 항목 이름이 먼저
                 for path, f, _ in LY.flatten(lay_, {}):
                     labels.setdefault(f["name"], f.get("label", f["name"]))
                 for f in lay_:
@@ -2005,7 +2072,7 @@ class App(tk.Tk):
                         labels.setdefault(sf["name"], sf.get("label", sf["name"]))
             lines = [(f"=== {time.strftime('%H:%M:%S')} {if_id}  거래번호 {tid}" + ("  [형식 오류 테스트: 잘못된 전문을 일부러 보냄]" if malformed else "")
                       + "\n", "h"),
-                     (f"보냄: {json.dumps(fields, ensure_ascii=False)[:600]}\n", None),
+                     (f"보냄 ({MF.label(self.cur['req_fmt'])}): {self._sent_text(fields, layout)}\n", None),
                      (f"결과: {res.status}  {res.elapsed_ms:.0f}ms  {res.detail}\n", None)]
             shown = dict(res.fields)
             if self.cur["res_fmt"] == "fixed":         # 숫자 칸의 앞 0(채움)은 빼고 보여 줌
